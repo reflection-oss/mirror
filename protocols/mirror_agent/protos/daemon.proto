@@ -8,6 +8,42 @@ import "google/protobuf/timestamp.proto";
 import "mirror/protocol/agent.proto";
 import "mirror/protocol/mirror.proto";
 
+// Product history reads at the hosted storage owner. Never implemented by workers.
+service TranscriptHistoryService {
+  rpc GetTranscriptPage(GetTranscriptPageRequest) returns (GetTranscriptPageResponse);
+  rpc BatchGetDiffs(BatchGetDiffsRequest) returns (BatchGetDiffsResponse);
+}
+
+message GetTranscriptPageRequest {
+  string session_id = 1;
+  uint64 offset = 2;
+  uint32 limit = 3;
+  bool omit_diffs = 4;
+}
+
+message GetTranscriptPageResponse {
+  repeated mirror.agent.v1.AgentMessage messages = 1;
+  uint64 total = 2;
+  repeated string omitted_diff_ids = 3;
+}
+
+message BatchGetDiffsRequest {
+  string session_id = 1;
+  // Up to 32 distinct canonical result sequences in this session's visible history.
+  repeated uint64 sequences = 2;
+}
+
+message MessageDiff {
+  uint64 sequence = 1;
+  string message_id = 2;
+  string patch = 3;
+}
+
+message BatchGetDiffsResponse {
+  // Missing records and non-diff records have no entry.
+  repeated MessageDiff diffs = 1;
+}
+
 // buf:lint:ignore SERVICE_SUFFIX
 service DaemonRPC {
   rpc GetDaemonInfo(GetDaemonInfoRequest) returns (GetDaemonInfoResponse);
@@ -19,6 +55,7 @@ service DaemonRPC {
   rpc ListConversations(ListConversationsRequest) returns (ListConversationsResponse);
   rpc SearchConversations(SearchConversationsRequest) returns (SearchConversationsResponse);
   rpc GetPromptHistory(GetPromptHistoryRequest) returns (GetPromptHistoryResponse);
+  rpc BatchGetDiffs(DaemonRPCBatchGetDiffsRequest) returns (DaemonRPCBatchGetDiffsResponse);
   rpc GetConversationMessages(GetConversationMessagesRequest) returns (GetConversationMessagesResponse);
   rpc ExportConversation(ExportConversationRequest) returns (ExportConversationResponse);
   rpc WatchWorkspaces(WatchWorkspacesRequest) returns (stream WatchWorkspacesResponse);
@@ -27,6 +64,8 @@ service DaemonRPC {
   rpc SwitchWorkspaceSession(SwitchWorkspaceSessionRequest) returns (SwitchWorkspaceSessionResponse);
   rpc OpenWorkspace(OpenWorkspaceRequest) returns (OpenWorkspaceResponse);
   rpc CloseWorkspace(CloseWorkspaceRequest) returns (CloseWorkspaceResponse);
+  rpc ForkSideChat(ForkSideChatRequest) returns (ForkSideChatResponse);
+  rpc DeleteSideChat(DeleteSideChatRequest) returns (DeleteSideChatResponse);
   rpc DeleteWorkspace(DeleteWorkspaceRequest) returns (DeleteWorkspaceResponse);
   // Delete a closed hosted session using only this daemon host's configured connection.
   rpc DeleteHostedWorkspace(DeleteHostedWorkspaceRequest) returns (DeleteHostedWorkspaceResponse);
@@ -35,7 +74,20 @@ service DaemonRPC {
   rpc ListRemoteSessions(ListRemoteSessionsRequest) returns (ListRemoteSessionsResponse);
   rpc StartRemoteSession(StartRemoteSessionRequest) returns (StartRemoteSessionResponse);
   rpc AttachWorkspace(AttachWorkspaceRequest) returns (AttachWorkspaceResponse);
+  // Legacy open is attachment-owned; persistent terminals live until end or worker shutdown.
+  rpc Terminal(stream TerminalRequest) returns (stream TerminalResponse);
+  // Holds a private Unix socket connected to one workspace loopback port until cancellation.
+  rpc OpenPreview(OpenPreviewRequest) returns (stream OpenPreviewResponse);
   rpc Exec(ExecRequest) returns (stream ExecResponse);
+}
+
+message DaemonRPCBatchGetDiffsRequest {
+  string session_id = 1;
+  repeated uint64 sequences = 2;
+}
+
+message DaemonRPCBatchGetDiffsResponse {
+  repeated MessageDiff diffs = 1;
 }
 
 message ListRemoteWorkspacesRequest {
@@ -150,6 +202,8 @@ message GetConversationMessagesRequest {
   uint32 limit = 3;
   // Opt in to an atomic live display snapshot on the first page; never attaches or starts a worker.
   bool include_runtime = 4;
+  // Omit patch bodies and edit arguments for collapsed transcript activity.
+  bool omit_diffs = 5;
 }
 
 message GetConversationMessagesResponse {
@@ -158,6 +212,7 @@ message GetConversationMessagesResponse {
   optional uint64 next_before_sequence = 2;
   // Presence means runtime was captured with this page; absent on older daemons and history pages.
   ConversationRuntime runtime = 3;
+  repeated string omitted_diff_ids = 4;
 }
 
 // Display-only state; no attachment, execution lease, or approval authority.
@@ -190,6 +245,9 @@ message GetDaemonInfoResponse {
   // Local workers preserve user images and documents, projecting documents for inference.
   bool supports_user_attachments = 9;
   bool supports_remote_sessions = 10;
+  // Workers hold a follow-up until the running turn would end, and release a
+  // queued input on request. An older worker would treat a follow-up as steering.
+  bool supports_follow_ups = 11;
 }
 
 // Stage a newer installation and drain accepted work before replacing the daemon.
@@ -275,6 +333,13 @@ message Workspace {
   optional bool can_delete_files = 14;
   // Display-only daemon-owned provenance; grants no attachment or execution authority.
   AgentLaunch agent_launch = 15;
+  SideChatOrigin side_chat_origin = 16;
+}
+
+// Display provenance for a specific session binding, not execution authority.
+message SideChatOrigin {
+  string session_id = 1;
+  string parent_session_id = 2;
 }
 
 message AgentLaunch {
@@ -413,6 +478,24 @@ message DeleteWorkspaceRequest {
 
 message DeleteWorkspaceResponse {}
 
+// Remove only the handle bound to this child; never delete files or descendants.
+message ForkSideChatRequest {
+  string source_session_id = 1;
+  string session_id = 2;
+  mirror.v1.ForkSnapshot snapshot = 3;
+}
+
+message ForkSideChatResponse {
+  string session_id = 1;
+}
+
+message DeleteSideChatRequest {
+  string session_id = 1;
+  string parent_session_id = 2;
+}
+
+message DeleteSideChatResponse {}
+
 message DeleteHostedWorkspaceRequest {
   string workspace_id = 1;
 }
@@ -525,6 +608,50 @@ message Skill {
   string path = 3;
   string body = 4;
   bool disable_model_invocation = 5;
+}
+
+message TerminalSize {
+  uint32 rows = 1;
+  uint32 cols = 2;
+}
+
+message PersistentTerminal {
+  string id = 1;
+  TerminalSize size = 2;
+  bool resume = 3;
+}
+
+message TerminalList {
+  repeated string ids = 1;
+}
+
+message TerminalRequest {
+  oneof payload {
+    TerminalSize open = 1;
+    bytes input = 2;
+    TerminalSize resize = 3;
+    PersistentTerminal persistent = 4;
+    bool list = 5;
+    string end = 6;
+  }
+}
+
+message TerminalResponse {
+  oneof payload {
+    bytes output = 1;
+    int32 exit_code = 2;
+    TerminalList terminals = 3;
+    bytes replay = 4;
+    bool ended = 5;
+  }
+}
+
+message OpenPreviewRequest {
+  uint32 port = 1;
+}
+
+message OpenPreviewResponse {
+  string socket_path = 1;
 }
 
 // Write UTF-8 input once, then close stdin; output remains streamed.

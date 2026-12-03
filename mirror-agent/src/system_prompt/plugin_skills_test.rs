@@ -45,6 +45,48 @@ async fn claude_commands_expand_arguments_as_text() {
 }
 
 #[test]
+fn a_command_with_a_blank_description_is_described_by_its_name() {
+    let source = tempfile::tempdir().expect("source");
+    let registry = tempfile::tempdir().expect("registry");
+    fs::create_dir_all(source.path().join("commands")).expect("commands");
+    fs::write(source.path().join("plugin.json"), r#"{"name":"review"}"#).expect("manifest");
+    fs::write(
+        source.path().join("commands/check.md"),
+        "---\ndescription: \"  \"\n---\nReview $ARGUMENTS",
+    )
+    .expect("command");
+    add_plugin(registry.path(), source.path()).expect("register");
+
+    let skills = load_plugin_skills(registry.path()).expect("skills");
+
+    assert_matches!(skills.as_slice(), [skill] if skill.name == "review:check" && skill.description == "check");
+}
+
+#[tokio::test]
+async fn a_slash_command_expands_arguments_like_a_mention() {
+    let source = tempfile::tempdir().expect("source");
+    let registry = tempfile::tempdir().expect("registry");
+    fs::create_dir_all(source.path().join("commands")).expect("commands");
+    fs::write(source.path().join("plugin.json"), r#"{"name":"review"}"#).expect("manifest");
+    fs::write(source.path().join("commands/check.md"), "Review $ARGUMENTS").expect("command");
+    add_plugin(registry.path(), source.path()).expect("register");
+    let skills = load_plugin_skills(registry.path()).expect("skills");
+    let input = AgentMessage {
+        payload: Some(agent_message::Payload::Chat(ChatRecord {
+            message: Some(chat_record::Message::User(UserMessage {
+                content: "/review:check the diff".into(),
+                ..UserMessage::default()
+            })),
+            ..ChatRecord::default()
+        })),
+        ..AgentMessage::default()
+    };
+    let context = MentionedSkills::new(skills).on_input(&[], &[input]).await;
+    assert_matches!(context.as_slice(), [message] if matches!(message.chat_message(),
+        Some(chat_record::Message::User(user)) if user.content.contains("Review the diff")));
+}
+
+#[test]
 fn codex_skill_paths_are_namespaced_and_deduplicated() {
     let source = tempfile::tempdir().expect("source");
     let registry = tempfile::tempdir().expect("registry");

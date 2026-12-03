@@ -20,6 +20,26 @@ remembers new ones as enabled without prompting, but leaves disabled ones off.
 account's filesystem, network, and credential access. Consent is not a code
 review or a sandbox; review project-provided extensions before enabling them.
 
+## ACP extensions
+
+`mirror acp --extension /absolute/path/to/extension` approves that directory's
+Python code for this invocation. Repeat `--extension` for multiple directories;
+each must contain `extension.py` and have a unique extension ID matching its
+folder name. ACP never discovers user, project, or packaged extensions and
+rejects `--trust-extensions`. Other modes reject `--extension`.
+
+Deploy the **entire native CLI and approved extensions inside a credential-free
+sandbox**. This option does not create isolation: Python executes in the CLI
+process, and workspace commands use the same local daemon attachment as ACP,
+never a host-shell fallback. Do not mount host credentials or grant host workload
+access to that environment. Remote execution configurations are unsupported.
+
+ACP uses native extension loading, configuration, reducers, effects, callback
+tools, catalog refresh, cancellation, and cleanup. Frontend actions, interactive
+terminals, extension-created agents or prompts, extension-requested restarts, and
+extension MCP/skill catalogs are unsupported and fail explicitly. Workspace shell
+calls require an attached worker; startup hooks run before attachment.
+
 ## GitHub sources
 
 - `/extensions-add`: paste URL → download → consent.

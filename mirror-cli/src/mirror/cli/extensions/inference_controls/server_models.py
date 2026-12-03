@@ -22,6 +22,9 @@ from mirror.cli import (
 
 EXTENSION_ID = 'core/inference-controls'
 _SERVER_DEFAULT = 'server default'
+# How many of the caller's newest endpoints the picker suggests before the
+# searchable list of every endpoint.
+_RECENT_ENDPOINTS = 5
 _RESOLUTION_ERRORS = (
   ValueError,
   TypeError,
@@ -66,7 +69,36 @@ class ServerFastMode(actions.ExtensionAction):
 def _session_models(
   listed: Sequence[mirror_pb2.Model],
 ) -> list[mirror_pb2.Model]:
-  return [model for model in listed if not model.subagent_only]
+  return [
+    model
+    for model in listed
+    if not model.subagent_only and not model.HasField('endpoint')
+  ]
+
+
+def _endpoints(listed: Sequence[mirror_pb2.Model]) -> list[mirror_pb2.Model]:
+  """The server's inference endpoints, the caller's newest first."""
+  return [model for model in listed if model.HasField('endpoint')]
+
+
+def _endpoint_choice(model: mirror_pb2.Model, section: str) -> selection.Choice:
+  endpoint = model.endpoint
+  return selection.Choice(
+    endpoint.base_url,
+    endpoint.name,
+    ' · '.join(
+      part
+      for part in (
+        model.id,
+        endpoint.cluster,
+        endpoint.created_by,
+        f'{model.context_window:,} tokens',
+      )
+      if part
+    ),
+    section=section,
+    search_terms=(model.id, endpoint.cluster, endpoint.created_by),
+  )
 
 
 def session_model(
@@ -82,34 +114,64 @@ def session_model(
 def server_model_choices(
   listed: Sequence[mirror_pb2.Model],
 ) -> tuple[selection.Choice, ...]:
-  """The server's session models as picker rows, in the server's order."""
-  return tuple(
-    selection.Choice(
-      model.id,
-      model.label,
-      ' · '.join((
-        *(('default',) if model.default else ()),
+  """The server's session models as picker rows, in the server's order.
+
+  The caller's newest inference endpoints follow as suggestions, then every
+  other endpoint, which the picker's search narrows.
+  """
+  endpoints = _endpoints(listed)
+  recent = [model for model in endpoints if model.endpoint.created_by_caller][
+    :_RECENT_ENDPOINTS
+  ]
+  rest = [model for model in endpoints if model not in recent]
+  return (
+    *(
+      selection.Choice(
         model.id,
-        f'{model.context_window:,} tokens',
-      )),
-    )
-    for model in _session_models(listed)
+        model.label,
+        ' · '.join((
+          *(('default',) if model.default else ()),
+          model.id,
+          f'{model.context_window:,} tokens',
+        )),
+        section='Server models' if endpoints else '',
+      )
+      for model in _session_models(listed)
+    ),
+    *(_endpoint_choice(model, 'Your recent endpoints') for model in recent),
+    *(_endpoint_choice(model, 'infctl endpoints') for model in rest),
   )
 
 
 def server_model_action(
   listed: Sequence[mirror_pb2.Model], model_id: str
 ) -> actions.Action:
-  """Switch to `model_id` when the server lists it for sessions."""
+  """Switch to `model_id` when the server lists it for sessions.
+
+  `model_id` may also be an endpoint's base URL, as picker rows name them, or
+  an endpoint's name or served model, which picks the first such endpoint.
+  """
   model = next(
     (model for model in _session_models(listed) if model.id == model_id),
     None,
   )
-  if model is None:
+  if model is not None:
+    return actions.SetRemoteModel(model.id, model.api)
+  endpoint = next(
+    (
+      model
+      for model in _endpoints(listed)
+      if model_id in (model.endpoint.base_url, model.endpoint.name, model.id)
+    ),
+    None,
+  )
+  if endpoint is None:
     return actions.ShowText(
       f"{model_id} is not on the server's model list.", style='ui.warning'
     )
-  return actions.SetRemoteModel(model.id, model.api)
+  return actions.SetRemoteModel(
+    endpoint.id, endpoint.api, endpoint.endpoint.base_url
+  )
 
 
 def model_command(
@@ -153,6 +215,7 @@ def _choose_model(
       extension_id=EXTENSION_ID,
       current=request.current,
       load=load,
+      placeholder='Search models and infctl endpoints',
     )
   )
 

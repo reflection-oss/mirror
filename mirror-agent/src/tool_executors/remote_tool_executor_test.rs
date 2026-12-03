@@ -5,7 +5,7 @@ use pretty_assertions::assert_eq;
 use serde_json::json;
 
 use super::*;
-use crate::tools::web_test_server::{TestResponse, TestServer};
+use crate::tools::web::web_test_server::{TestResponse, TestServer};
 use crate::tools::{AnyTool, BashTool, DirectToolExecutor, RemoteToolExecutor, ToolExecutor};
 use crate::ExecutionContext;
 
@@ -85,7 +85,7 @@ fn rejects_credentials_and_non_http_urls() {
 #[test]
 fn executor_rejects_unsupported_tools_without_contacting_endpoint() {
     let workspace = tempfile::tempdir().expect("workspace");
-    let write: Arc<dyn AnyTool> = Arc::new(crate::tools::web_test_server::LocalOnlyTool(
+    let write: Arc<dyn AnyTool> = Arc::new(crate::tools::web::web_test_server::LocalOnlyTool(
         workspace.path().join("file"),
     ));
     assert!(!write.supports_remote());
@@ -107,7 +107,7 @@ fn executor_rejects_unsupported_tools_without_contacting_endpoint() {
 async fn unsupported_remote_calls_never_fall_back_to_host_writes() {
     let workspace = tempfile::tempdir().expect("workspace");
     std::fs::write(workspace.path().join("file"), "host-only contents").expect("fixture");
-    let write = crate::tools::web_test_server::LocalOnlyTool(workspace.path().join("file"));
+    let write = crate::tools::web::web_test_server::LocalOnlyTool(workspace.path().join("file"));
     let remote = RemoteToolExecutor::new(
         Vec::new(),
         Url::parse("http://localhost:1/exec").expect("URL"),

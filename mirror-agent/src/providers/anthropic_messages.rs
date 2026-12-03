@@ -50,6 +50,23 @@ pub struct AnthropicMessagesConfig {
     pub model: String,
     pub api_key: String,
     pub base_url: String,
+    pub cache_lifetime: PromptCacheLifetime,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PromptCacheLifetime {
+    #[default]
+    FiveMinutes,
+    OneHour,
+}
+
+impl PromptCacheLifetime {
+    fn cache_control(self) -> Value {
+        match self {
+            Self::FiveMinutes => json!({"type": "ephemeral"}),
+            Self::OneHour => json!({"type": "ephemeral", "ttl": "1h"}),
+        }
+    }
 }
 
 impl std::fmt::Debug for AnthropicMessagesConfig {
@@ -119,12 +136,13 @@ impl AnthropicMessages {
         prefix.update(json!(tools).to_string().as_bytes());
         prefix.update(json!(system).to_string().as_bytes());
         let (messages, prefix) = serialize_messages(&request.messages, prefix)?;
+        let cache_control = self.config.cache_lifetime.cache_control();
         let mut body = Map::from_iter([
             ("model".to_string(), json!(self.config.model)),
             ("max_tokens".to_string(), json!(max_tokens)),
             ("stream".to_string(), Value::Bool(true)),
             ("messages".to_string(), Value::Array(messages)),
-            ("cache_control".to_string(), json!({"type": "ephemeral"})),
+            ("cache_control".to_string(), cache_control.clone()),
         ]);
         if !system.is_empty() {
             body.insert(
@@ -132,11 +150,11 @@ impl AnthropicMessages {
                 json!([{
                     "type": "text",
                     "text": system,
-                    "cache_control": {"type": "ephemeral"},
+                    "cache_control": cache_control,
                 }]),
             );
         } else if let Some(last) = tools.last_mut() {
-            last["cache_control"] = json!({"type": "ephemeral"});
+            last["cache_control"] = cache_control;
         }
         if !tools.is_empty() {
             body.insert("tools".to_string(), Value::Array(tools));
@@ -563,6 +581,7 @@ impl CompletionState {
                     r#type: "function".to_string(),
                     function: Some(FunctionCall { name, arguments }),
                     provider_fields: None,
+                    ..ToolCall::default()
                 }),
             }
         }
@@ -823,6 +842,7 @@ mod tests {
                 model: "claude-opus-4-8".to_string(),
                 api_key: "test-key".to_string(),
                 base_url: "https://api.anthropic.com".to_string(),
+                cache_lifetime: PromptCacheLifetime::FiveMinutes,
             },
             super::super::http_client(None).expect("test HTTP client configuration is valid"),
         )
@@ -917,12 +937,14 @@ mod tests {
                 model: "claude-opus-4-8".into(),
                 api_key: "synthetic-test-key".into(),
                 base_url: format!("http://{address}"),
+                cache_lifetime: PromptCacheLifetime::FiveMinutes,
             },
             super::super::http_client(None).expect("test HTTP client"),
         );
         let request = async {
             let events = provider
                 .stream(CompletionRequest {
+                    metadata: None,
                     messages: vec![chat_record::Message::User(UserMessage {
                         content: "hello".into(),
                         ..Default::default()
@@ -951,6 +973,7 @@ mod tests {
     #[test]
     fn request_body_uses_messages_shapes() {
         let request = CompletionRequest {
+            metadata: None,
             messages: vec![
                 chat_record::Message::System(SystemMessage {
                     content: "be helpful".to_string(),
@@ -1050,8 +1073,50 @@ mod tests {
     }
 
     #[test]
+    fn request_body_marks_every_cache_point_for_an_hour_when_asked() {
+        let request = CompletionRequest {
+            metadata: None,
+            messages: vec![
+                chat_record::Message::System(SystemMessage {
+                    content: "be helpful".to_string(),
+                }),
+                chat_record::Message::User(UserMessage {
+                    parts: Vec::new(),
+                    documents: Vec::new(),
+                    checkpoint: None,
+                    images: Vec::new(),
+                    content: "hello".to_string(),
+                }),
+            ],
+            tools: Vec::new(),
+            max_tokens: None,
+            inference: None,
+        };
+        let provider = AnthropicMessages::new(
+            AnthropicMessagesConfig {
+                model: "claude-opus-4-8".to_string(),
+                api_key: "test-key".to_string(),
+                base_url: "https://api.anthropic.com".to_string(),
+                cache_lifetime: PromptCacheLifetime::OneHour,
+            },
+            super::super::http_client(None).expect("test HTTP client configuration is valid"),
+        );
+
+        let (body, _) = provider
+            .request_body(request)
+            .expect("valid messages serialize");
+
+        let hour = json!({"type": "ephemeral", "ttl": "1h"});
+        assert_eq!(
+            (&body["cache_control"], &body["system"][0]["cache_control"]),
+            (&hour, &hour)
+        );
+    }
+
+    #[test]
     fn request_body_omits_thinking_when_effort_is_none() {
         let request = CompletionRequest {
+            metadata: None,
             messages: vec![chat_record::Message::User(UserMessage {
                 parts: Vec::new(),
                 documents: Vec::new(),
@@ -1238,6 +1303,7 @@ mod tests {
                     arguments: "{\"cmd\":\"ls\"}".to_string(),
                 }),
                 provider_fields: None,
+                ..ToolCall::default()
             }],
             reasoning_content: Some("plan".to_string()),
             reasoning_details: vec![json_to_struct(json!({
@@ -1277,6 +1343,7 @@ mod tests {
 
     fn request(messages: Vec<chat_record::Message>) -> CompletionRequest {
         CompletionRequest {
+            metadata: None,
             messages,
             tools: Vec::new(),
             max_tokens: None,

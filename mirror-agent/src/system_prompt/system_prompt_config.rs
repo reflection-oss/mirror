@@ -53,3 +53,57 @@ pub struct ResolvedInstructions {
     pub instructions: Vec<(String, String)>,
     pub skills: Vec<Skill>,
 }
+
+/// An upload is pending until the replacement window commits; skill consumers see only the active window.
+#[derive(Clone, Debug)]
+pub struct CompactionRefresh {
+    pub active: tokio::sync::watch::Sender<ResolvedInstructions>,
+    pub(crate) pending: tokio::sync::watch::Sender<Option<mirror_protocol::PersonalContext>>,
+    pub(crate) base: std::sync::Arc<SystemPromptConfig>,
+}
+
+impl CompactionRefresh {
+    pub fn new(
+        base: SystemPromptConfig,
+        active: tokio::sync::watch::Sender<ResolvedInstructions>,
+    ) -> Self {
+        Self {
+            active,
+            base: std::sync::Arc::new(base),
+            pending: tokio::sync::watch::channel(None).0,
+        }
+    }
+
+    pub fn stage(&self, snapshot: mirror_protocol::PersonalContext) -> std::io::Result<()> {
+        super::validate_instruction_snapshot(&snapshot.personal_instructions)?;
+        super::validate_personal_skills(&snapshot.skills)?;
+        self.pending.send_replace(Some(snapshot));
+        Ok(())
+    }
+}
+
+impl ResolvedInstructions {
+    pub fn replace_personal(&mut self, snapshot: &mirror_protocol::PersonalContext) {
+        self.instructions
+            .retain(|(source, _)| source != "Personal instructions");
+        self.instructions.splice(
+            0..0,
+            super::render_instructions(&snapshot.personal_instructions)
+                .into_iter()
+                .map(|(_, text)| ("Personal instructions".into(), text)),
+        );
+        self.skills
+            .retain(|s| !s.path.starts_with("~/.mirror/skills"));
+        for s in &snapshot.skills {
+            if !self.skills.iter().any(|existing| existing.name == s.name) {
+                self.skills.push(Skill {
+                    path: format!("~/.mirror/skills/{}/SKILL.md", s.name).into(),
+                    name: s.name.clone(),
+                    description: s.description.clone(),
+                    body: s.body.replace("</skill", "<\\/skill"),
+                    disable_model_invocation: s.disable_model_invocation,
+                });
+            }
+        }
+    }
+}

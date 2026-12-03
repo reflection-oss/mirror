@@ -503,7 +503,7 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
-    use crate::tools::web_test_server::{TestResponse, TestServer};
+    use crate::tools::web::web_test_server::{TestResponse, TestServer};
 
     fn review(name: &str) -> LocalModelDownload {
         LocalModelDownload {

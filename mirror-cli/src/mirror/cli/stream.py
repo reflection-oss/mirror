@@ -136,11 +136,10 @@ class StreamPane:
         refusal=refusal,
       )
     ]
-    # Streamed text can precede silent reasoning within the same response.
-    if reasoning or (
-      (content or refusal) and not self._get_state().stream.pending
-    ):
-      actions.append(_actions.SetStatus('thinking…'))
+    if reasoning:
+      actions.append(_actions.SetStatus('reasoning…'))
+    elif content or refusal:
+      actions.append(_actions.SetStatus('generating…'))
     committed_reasoning = (
       preview.reasoning
       if (content or refusal)
@@ -261,8 +260,8 @@ class StreamPane:
         _actions.StreamToolCall(index, name, arguments), pending
       )
     )
-    if pending is not None:
-      actions.append(_actions.SetStatus('running tool…'))
+    if tool_call.name or tool_call.arguments:
+      actions.append(_actions.SetStatus('generating…'))
     self._dispatch(actions)
     if reasoning is not None or content is not None:
       self._high_water = 0

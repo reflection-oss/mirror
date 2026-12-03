@@ -2,10 +2,10 @@ use super::execution_runtime::{ExecutionCommand, ExecutionRequest};
 use crate::egress::{EgressConnector, JAVA_TRUSTSTORE};
 use crate::guest::GuestState;
 use mirror_sandbox::{egress_update, EgressEvent, EgressUpdate};
-use mirror_sandbox::{run_command_request, RunCommandRequest, RunCommandResponse};
 use mirror_sandbox::{
     sandboxd_server::Sandboxd, CancelRequest, CancelResponse, ExecuteEvent, ExecuteRequest,
 };
+use mirror_sandbox::{CommandStart, RunCommandRequest, RunCommandResponse};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -99,8 +99,7 @@ impl Sandboxd for SandboxdService {
         let first = tokio::time::timeout(std::time::Duration::from_secs(5), input.message())
             .await
             .map_err(|_| Status::deadline_exceeded("command start timed out"))??;
-        let Some(run_command_request::Input::Start(request)) =
-            first.and_then(|request| request.input)
+        let Some(request) = CommandStart::from_input(first.and_then(|request| request.input))
         else {
             return Err(Status::invalid_argument("expected command start"));
         };

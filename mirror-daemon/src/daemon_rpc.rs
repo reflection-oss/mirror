@@ -7,7 +7,9 @@ use std::time::Duration;
 use futures_core::Stream;
 use mirror_protocol::agent_rpc_server::AgentRpc;
 use mirror_protocol::daemon::{
-    self, daemon_rpc_server::DaemonRpc as DaemonService, exec_response, ExecRequest, ExecResponse,
+    self, daemon_rpc_server::DaemonRpc as DaemonService, exec_response, BatchGetDiffsRequest,
+    BatchGetDiffsResponse, DaemonRpcBatchGetDiffsRequest, DaemonRpcBatchGetDiffsResponse,
+    ExecRequest, ExecResponse,
 };
 use mirror_protocol::mirror::{
     mirror_rpc_server::MirrorRpc, DeleteSessionRequest, DeleteSessionResponse, ForkSessionRequest,
@@ -258,6 +260,53 @@ impl DaemonService for DaemonRpc {
         Ok(Response::new(response))
     }
 
+    async fn batch_get_diffs(
+        &self,
+        request: Request<DaemonRpcBatchGetDiffsRequest>,
+    ) -> Result<Response<DaemonRpcBatchGetDiffsResponse>, Status> {
+        self.check_identity(&request)?;
+        let request = request.into_inner();
+        let request = BatchGetDiffsRequest {
+            session_id: request.session_id,
+            sequences: request.sequences,
+        };
+        crate::transcript_diffs::validate(&request)?;
+        let response = |batch: BatchGetDiffsResponse| {
+            Response::new(DaemonRpcBatchGetDiffsResponse { diffs: batch.diffs })
+        };
+        if let Some(session) = self.registry.live_session(&request.session_id) {
+            if session.settings().kind() == daemon::WorkspaceKind::Remote {
+                return session.batch_get_diffs(request).await.map(response);
+            }
+        } else if self.registry.changes().borrow().workspaces.iter().any(|w| {
+            w.session_id == request.session_id && w.kind() == daemon::WorkspaceKind::Remote
+        }) {
+            return Err(Status::failed_precondition(
+                "reconnect to load hosted diffs",
+            ));
+        }
+        let database = self.database.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut diffs = crate::transcript_diffs::DiffBatch::default();
+            for sequence in request.sequences {
+                let page = mirror_agent::local::conversation_messages(
+                    &database,
+                    &daemon::GetConversationMessagesRequest {
+                        session_id: request.session_id.clone(),
+                        before_sequence: Some(sequence + 1),
+                        limit: 1,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|error| Status::failed_precondition(error.to_string()))?;
+                diffs.push(sequence, page.messages)?;
+            }
+            Ok(response(diffs.finish()))
+        })
+        .await
+        .map_err(|error| Status::internal(error.to_string()))?
+    }
+
     async fn get_conversation_messages(
         &self,
         request: Request<daemon::GetConversationMessagesRequest>,
@@ -269,17 +318,30 @@ impl DaemonService for DaemonRpc {
                 "session identity is required; message limit must not exceed 128",
             ));
         }
+        let summarize = request.omit_diffs;
+        let response = |mut page: daemon::GetConversationMessagesResponse| {
+            if summarize {
+                page.omitted_diff_ids
+                    .extend(crate::transcript_diffs::omit(&mut page.messages));
+            }
+            Response::new(page)
+        };
         let include_runtime = request.include_runtime && request.before_sequence.is_none();
         if let Some(session) = self.registry.live_session(&request.session_id) {
             if include_runtime {
-                return session.snapshot(request.limit).await.map(Response::new);
+                return session.snapshot(request.limit).await.map(response);
             }
             if let Some(before) = request.before_sequence {
                 if session.settings().kind() == daemon::WorkspaceKind::Remote {
                     return session
-                        .hosted_history_before(&request.session_id, before, request.limit)
+                        .hosted_history_before(
+                            &request.session_id,
+                            before,
+                            request.limit,
+                            summarize,
+                        )
                         .await
-                        .map(Response::new);
+                        .map(response);
                 }
             }
         } else if request.before_sequence.is_some()
@@ -304,11 +366,11 @@ impl DaemonService for DaemonRpc {
         if include_runtime {
             // A worker may have become available while the durable tail was read.
             if let Some(session) = self.registry.live_session(&session_id) {
-                return session.snapshot(limit).await.map(Response::new);
+                return session.snapshot(limit).await.map(response);
             }
             page.runtime = Some(daemon::ConversationRuntime::default());
         }
-        Ok(Response::new(page))
+        Ok(response(page))
     }
 
     async fn export_conversation(
@@ -461,6 +523,43 @@ impl DaemonService for DaemonRpc {
             .await?;
         Ok(Response::new(daemon::CloseWorkspaceResponse {}))
     }
+    async fn fork_side_chat(
+        &self,
+        request: Request<daemon::ForkSideChatRequest>,
+    ) -> Result<Response<daemon::ForkSideChatResponse>, Status> {
+        self.check_identity(&request)?;
+        let attachment = attachment_id(&request)?;
+        let request = request.into_inner();
+        let snapshot = request
+            .snapshot
+            .ok_or_else(|| Status::invalid_argument("missing fork snapshot"))?;
+        uuid::Uuid::parse_str(&request.session_id)
+            .map_err(|_| Status::invalid_argument("child session ID must be a UUID"))?;
+        let child = self
+            .registry
+            .fork(
+                attachment,
+                ForkSessionRequest {
+                    source_session_id: request.source_session_id,
+                    session_id: request.session_id,
+                    snapshot: Some(snapshot),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await?;
+        Ok(Response::new(daemon::ForkSideChatResponse {
+            session_id: child.session_id,
+        }))
+    }
+    async fn delete_side_chat(
+        &self,
+        request: Request<daemon::DeleteSideChatRequest>,
+    ) -> Result<Response<daemon::DeleteSideChatResponse>, Status> {
+        self.check_identity(&request)?;
+        self.registry.delete_side_chat(request.into_inner()).await?;
+        Ok(Response::new(daemon::DeleteSideChatResponse {}))
+    }
     async fn delete_workspace(
         &self,
         request: Request<daemon::DeleteWorkspaceRequest>,
@@ -562,6 +661,90 @@ impl DaemonService for DaemonRpc {
         Ok(Response::new(response))
     }
 
+    type TerminalStream = ReceiverStream<Result<daemon::TerminalResponse, Status>>;
+    async fn terminal(
+        &self,
+        request: Request<Streaming<daemon::TerminalRequest>>,
+    ) -> Result<Response<Self::TerminalStream>, Status> {
+        self.check_identity(&request)?;
+        let (workspace, mut lease, terminals) =
+            self.registry.execution(attachment_id(&request)?).await?;
+        let mut input = request.into_inner();
+        let first = tokio::select! {
+            _ = lease.closed() => return Err(Status::cancelled("attachment closed")),
+            first = tokio::time::timeout(Duration::from_secs(10), input.message()) => first.map_err(|_| Status::deadline_exceeded("terminal open timed out"))??,
+        };
+        use daemon::terminal_request::Payload;
+        let (output, stream) = mpsc::channel(8);
+        let size = match first.and_then(|frame| frame.payload) {
+            Some(Payload::Open(size)) => size,
+            Some(operation) => {
+                terminals
+                    .handle(operation, workspace, lease, input, output)
+                    .await?;
+                return Ok(Response::new(ReceiverStream::new(stream)));
+            }
+            None => return Err(Status::invalid_argument("missing terminal operation")),
+        };
+        crate::workspace::terminal_size(size)?;
+        tokio::spawn(async move {
+            if lease.is_closed() {
+                return;
+            }
+            if let Err(error) = workspace
+                .terminal(size, Box::pin(input), &output, &mut lease)
+                .await
+            {
+                tokio::select! { _ = lease.closed() => {}, _ = output.send(Err(error)) => {} }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(stream)))
+    }
+
+    type OpenPreviewStream = ReceiverStream<Result<daemon::OpenPreviewResponse, Status>>;
+    async fn open_preview(
+        &self,
+        request: Request<daemon::OpenPreviewRequest>,
+    ) -> Result<Response<Self::OpenPreviewStream>, Status> {
+        self.check_identity(&request)?;
+        let (workspace, mut lease, _) = self.registry.execution(attachment_id(&request)?).await?;
+        let port = u16::try_from(request.into_inner().port)
+            .ok()
+            .filter(|p| *p >= 1024)
+            .ok_or_else(|| Status::invalid_argument("invalid preview port"))?;
+        let dir = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .prefix("mr-preview-")
+            .tempdir_in("/tmp")
+            .map_err(|_| Status::internal("preview directory unavailable"))?;
+        let path = dir.path().join("site");
+        let listener = tokio::net::UnixListener::bind(&path)
+            .map_err(|_| Status::internal("preview socket unavailable"))?;
+        let (send, stream) = mpsc::channel(1);
+        send.try_send(Ok(daemon::OpenPreviewResponse {
+            socket_path: path.to_string_lossy().into_owned(),
+        }))
+        .map_err(|_| Status::internal("preview closed"))?;
+        tokio::spawn(async move {
+            let _directory = dir;
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = send.closed() => break,
+                    _ = lease.closed() => break,
+                    _ = connections.join_next(), if !connections.is_empty() => {},
+                    opened = listener.accept(), if connections.len() < 32 => {
+                        let Ok((socket, _)) = opened else { break };
+                        let workspace = workspace.clone();
+                        connections.spawn(async move { workspace.preview(port, socket).await });
+                    }
+                }
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(stream)))
+    }
+
     type ExecStream = ReceiverStream<Result<ExecResponse, Status>>;
     async fn exec(
         &self,
@@ -578,7 +761,7 @@ impl DaemonService for DaemonRpc {
                 "invalid process argument count or size",
             ));
         }
-        let (workspace, lease) = self.registry.execution(id).await?;
+        let (workspace, lease, _) = self.registry.execution(id).await?;
         let (output, stream) = mpsc::channel(16);
         tokio::spawn(async move {
             let result = run_process(workspace.as_ref(), lease, request, &output).await;
@@ -724,8 +907,9 @@ impl MirrorRpc for DaemonRpc {
         &self,
         request: Request<ForkSessionRequest>,
     ) -> Result<Response<ForkSessionResponse>, Status> {
+        self.check_identity(&request)?;
         self.registry
-            .fork(attachment_id(&request)?, request.into_inner())
+            .fork(attachment_id(&request)?, request.into_inner(), false)
             .await
             .map(Response::new)
     }

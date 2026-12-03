@@ -47,7 +47,13 @@ def _content(state: state.State) -> formatted_text.StyleAndTextTuples:
     return []
   if state.turn.compaction_started is not None:
     status = 'Compacting'
-  elif status in {'thinking…', 'running tool…'}:
+  elif status == 'thinking…':
+    status = 'Waiting for response'
+  elif status == 'reasoning…':
+    status = 'Reasoning'
+  elif status == 'generating…':
+    status = 'Generating'
+  elif status == 'running tool…':
     calls = (*state.stream.running, *state.stream.pending)
     key = state.tool_group.key if state.tool_group is not None else None
     if key is None and calls:

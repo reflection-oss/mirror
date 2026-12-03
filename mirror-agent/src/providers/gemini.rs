@@ -56,6 +56,33 @@ impl Llm for Gemini {
 struct GeminiWire;
 
 impl ChatWireExtension for GeminiWire {
+    fn shape_request(&self, body: &mut Map<String, Value>) {
+        if body.contains_key("extra_body") {
+            return;
+        }
+        let mut thinking = Map::from_iter([("include_thoughts".to_string(), json!(true))]);
+        if let Some(effort) = body.remove("reasoning_effort") {
+            let level = if effort == "max" {
+                json!("high")
+            } else {
+                effort
+            };
+            thinking.insert("thinking_level".into(), level);
+        }
+        body.insert(
+            "extra_body".into(),
+            json!({"google": {"thinking_config": thinking}}),
+        );
+    }
+
+    fn marks_reasoning(&self, extra_content: &Value) -> bool {
+        extra_content
+            .get("google")
+            .and_then(|google| google.get("thought"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     fn replay_assistant(&self, message: &AssistantMessage, wire: &mut Map<String, Value>) {
         wire.remove("reasoning_content");
         wire.remove("reasoning_details");
@@ -138,13 +165,17 @@ fn replay_thought_signature(wire: &mut Map<String, Value>, fields: Option<&prost
     }
 }
 
+pub(super) fn supports_developer_api_model(model: &str) -> bool {
+    matches!(model, "gemini-4-argon" | "gemini-4-neon")
+}
+
 pub(super) fn validate_developer_api_request(request: &CompletionRequest) -> Result<(), LlmError> {
     if request
         .max_tokens
         .is_some_and(|tokens| tokens == 0 || tokens > 65_536)
     {
         return Err(LlmError::Request(
-            "Gemini 4 Argon supports 1..65536 output tokens per stream; long decode is not supported by the OpenAI-compatible API".into(),
+            "Gemini supports 1..65536 output tokens per stream; long decode is not supported by the OpenAI-compatible API".into(),
         ));
     }
     if let Some(inference) = &request.inference {
@@ -155,7 +186,8 @@ pub(super) fn validate_developer_api_request(request: &CompletionRequest) -> Res
             .is_some_and(|effort| !matches!(effort, "none" | "low" | "medium" | "high"))
         {
             return Err(LlmError::Request(
-                "Gemini 4 Argon reasoning effort must be none (provider default), low, medium, or high".into(),
+                "Gemini reasoning effort must be none (provider default), low, medium, or high"
+                    .into(),
             ));
         }
         if inference
@@ -181,6 +213,8 @@ mod tests {
     use mirror_protocol::chat_record;
     use mirror_protocol::FunctionCall;
     use mirror_protocol::InferenceConfig;
+    use mirror_protocol::StreamContent;
+    use mirror_protocol::StreamReasoning;
     use mirror_protocol::ToolMessage;
     use mirror_protocol::UserMessage;
     use pretty_assertions::assert_eq;
@@ -235,6 +269,7 @@ mod tests {
 
     fn request(messages: Vec<chat_record::Message>) -> CompletionRequest {
         CompletionRequest {
+            metadata: None,
             messages,
             tools: vec![],
             max_tokens: None,
@@ -289,6 +324,110 @@ mod tests {
         );
     }
 
+    fn with_effort(effort: &str) -> CompletionRequest {
+        CompletionRequest {
+            inference: Some(InferenceConfig {
+                reasoning_effort: Some(effort.into()),
+                ..Default::default()
+            }),
+            ..request(vec![user("hi")])
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_asks_for_thought_summaries_at_the_selected_level() {
+        let (body, events) = exchange(with_effort("high"), DONE).await;
+
+        events.expect("stream completes");
+        assert_eq!(
+            body["extra_body"],
+            json!({"google": {"thinking_config": {
+                "include_thoughts": true,
+                "thinking_level": "high",
+            }}})
+        );
+        assert_eq!(body.get("reasoning_effort"), None);
+    }
+
+    #[tokio::test]
+    async fn stream_asks_for_thought_summaries_at_the_default_level() {
+        let (body, events) = exchange(request(vec![user("hi")]), DONE).await;
+
+        events.expect("stream completes");
+        assert_eq!(
+            body["extra_body"],
+            json!({"google": {"thinking_config": {"include_thoughts": true}}})
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_sends_max_effort_as_the_high_thinking_level() {
+        let (body, events) = exchange(with_effort("max"), DONE).await;
+
+        events.expect("stream completes");
+        assert_eq!(
+            body["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            json!("high")
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_leaves_a_caller_supplied_extra_body_alone() {
+        let mut request = with_effort("high");
+        request.inference = request.inference.map(|inference| InferenceConfig {
+            extra_body: Some(
+                r#"{"extra_body": {"google": {"thought_tag_marker": "think"}}}"#.into(),
+            ),
+            ..inference
+        });
+
+        let (body, events) = exchange(request, DONE).await;
+
+        events.expect("stream completes");
+        assert_eq!(
+            body["extra_body"],
+            json!({"google": {"thought_tag_marker": "think"}})
+        );
+        assert_eq!(body["reasoning_effort"], json!("high"));
+    }
+
+    #[tokio::test]
+    async fn stream_reports_thought_summaries_as_reasoning() {
+        let (_, events) = exchange(
+            request(vec![user("count the trees")]),
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Counting rows\",",
+                "\"extra_content\":{\"google\":{\"thought\":true}}}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"351 trees\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\",",
+                "\"extra_content\":{\"google\":{\"thought_signature\":\"message-signature\"}}},",
+                "\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+
+        let events = events.expect("stream completes");
+        assert_eq!(
+            events[..2],
+            [
+                StreamEvent::Reasoning(StreamReasoning {
+                    reasoning: "Counting rows".into(),
+                }),
+                StreamEvent::Content(StreamContent {
+                    content: "351 trees".into(),
+                }),
+            ]
+        );
+        let completion =
+            assert_matches!(events.last(), Some(StreamEvent::Final(completion)) => completion);
+        assert_eq!(
+            completion.message.reasoning_content.as_deref(),
+            Some("Counting rows")
+        );
+        assert_eq!(completion.message.content.as_deref(), Some("351 trees"));
+    }
+
     #[tokio::test]
     async fn stream_rejects_conflicting_thought_signatures() {
         let (_, events) = exchange(
@@ -324,6 +463,7 @@ mod tests {
                     arguments: String::new(),
                 }),
                 provider_fields: signature("tool-signature"),
+                parent_tool_call_id: None,
             }],
             ..Default::default()
         });
@@ -385,6 +525,7 @@ mod tests {
     #[test]
     fn developer_api_rejects_unsupported_controls_before_inference() {
         let mut request = CompletionRequest {
+            metadata: None,
             messages: vec![],
             tools: vec![],
             max_tokens: Some(65_536),

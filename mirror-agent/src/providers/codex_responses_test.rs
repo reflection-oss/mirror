@@ -101,6 +101,7 @@ async fn responses_and_codex_forward_cumulative_usage() {
         .await
         .expect("provider");
         let stream = provider.stream(CompletionRequest {
+            metadata: None,
             messages: vec![],
             tools: vec![],
             max_tokens: None,
@@ -122,6 +123,7 @@ async fn responses_and_codex_forward_cumulative_usage() {
 fn request_moves_system_prompt_to_codex_fields() {
     let auth = TestAuthFile::new();
     let request = CompletionRequest {
+        metadata: None,
         messages: vec![
             chat_record::Message::System(SystemMessage {
                 content: "be helpful".to_string(),
@@ -171,6 +173,7 @@ fn request_moves_system_prompt_to_codex_fields() {
 fn request_keeps_extra_body_over_codex_defaults() {
     let auth = TestAuthFile::new();
     let request = CompletionRequest {
+        metadata: None,
         messages: vec![chat_record::Message::User(UserMessage {
             parts: Vec::new(),
             documents: Vec::new(),
@@ -203,6 +206,7 @@ fn request_preserves_an_empty_system_prompt() {
     let auth = TestAuthFile::new();
     let body = provider(&auth.0)
         .request_body(CompletionRequest {
+            metadata: None,
             messages: vec![chat_record::Message::System(SystemMessage {
                 content: String::new(),
             })],
@@ -263,8 +267,8 @@ async fn revoked_authority_prevents_the_codex_retry_from_reaching_the_server() {
     use futures_util::future::BoxFuture;
     use futures_util::TryStreamExt;
 
-    use crate::tools::web_test_server::TestResponse;
-    use crate::tools::web_test_server::TestServer;
+    use crate::tools::web::web_test_server::TestResponse;
+    use crate::tools::web::web_test_server::TestServer;
 
     struct FirstRequestOnly {
         active: AtomicBool,
@@ -315,6 +319,7 @@ async fn revoked_authority_prevents_the_codex_retry_from_reaching_the_server() {
     )
     .expect("provider");
     let request = CompletionRequest {
+        metadata: None,
         messages: vec![],
         tools: vec![],
         max_tokens: None,

@@ -24,6 +24,7 @@ fn provider() -> ResponsesClient {
 #[test]
 fn request_body_contains_messages_tools_and_session_settings() {
     let request = CompletionRequest {
+        metadata: None,
         messages: vec![
             chat_record::Message::System(SystemMessage {
                 content: "be helpful".to_string(),
@@ -89,6 +90,7 @@ fn request_body_contains_messages_tools_and_session_settings() {
 #[test]
 fn request_body_sends_an_unnamed_image_alone_when_the_message_has_no_text() {
     let request = CompletionRequest {
+        metadata: None,
         messages: vec![chat_record::Message::User(UserMessage {
             parts: Vec::new(),
             documents: Vec::new(),
@@ -124,6 +126,7 @@ fn request_body_sends_an_unnamed_image_alone_when_the_message_has_no_text() {
 fn request_body_merges_extra_body_last() {
     let body = provider()
         .request_body(CompletionRequest {
+            metadata: None,
             messages: vec![chat_record::Message::User(UserMessage {
                 parts: Vec::new(),
                 documents: Vec::new(),
@@ -147,6 +150,7 @@ fn request_body_merges_extra_body_last() {
 #[test]
 fn request_body_omits_disabled_reasoning() {
     let request = CompletionRequest {
+        metadata: None,
         messages: vec![],
         tools: vec![],
         max_tokens: None,
@@ -170,6 +174,7 @@ fn request_body_omits_disabled_reasoning() {
 async fn stream_rejects_unsupported_sampling_before_sending_a_request() {
     let provider = provider();
     let stream = provider.stream(CompletionRequest {
+        metadata: None,
         messages: vec![],
         tools: vec![],
         max_tokens: None,
@@ -367,6 +372,7 @@ async fn stream_uses_the_websocket_when_one_is_configured() {
 
     let events = provider
         .stream(CompletionRequest {
+            metadata: None,
             messages: vec![chat_record::Message::User(UserMessage {
                 parts: Vec::new(),
                 documents: Vec::new(),

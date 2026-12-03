@@ -1440,6 +1440,13 @@ def test_installed_cli_pty(
         'analytics_notice_shown': True,
         'new_workspace_kind': 'normal',
       }
+      os.write(master, b'/goal')
+      _wait_for_screen(child, screen, stream, 'Set or inspect')
+      os.write(master, b'\r')
+      _wait_for_screen(
+        child, screen, stream, 'No goal set. Use /goal <objective>.'
+      )
+      _wait_for_screen(child, screen, stream, 'Example: /goal')
       os.write(master, _PROMPT.encode() + b'\r')
       _wait_for_screen(child, screen, stream, '(11 tokens)')
       server.release_response.put(None)
@@ -1475,9 +1482,14 @@ def test_installed_cli_pty(
         os.kill(child.pid, signal.SIGCONT)
       os.write(master, 'draft é'.encode())
       _wait_for_screen(child, screen, stream, 'draft é')
-      os.write(
-        master, b'\x15\x04'
-      )  # Clear the draft and request graceful shutdown.
+      os.write(master, b'\x15/goal Verify the build\r')
+      goal_header = 'Goal · active: Verify the build'
+      _wait_for_screen(child, screen, stream, goal_header, exact_row=True)
+      assert screen.display[0].strip() == goal_header
+      os.write(master, b'/goal clear\r')
+      _wait_for_screen(child, screen, stream, 'Goal cleared.')
+      assert screen.display[0].strip() != goal_header
+      os.write(master, b'\x04')
       _wait_for_screen(child, screen, stream, None)
     finally:
       server.release_response.put(None)

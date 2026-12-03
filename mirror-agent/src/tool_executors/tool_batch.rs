@@ -67,7 +67,9 @@ async fn run_call(
 }
 
 /// A panicking call yields its own error output instead of ending the batch.
-async fn isolate(execution: BoxFuture<'static, ToolOutput>) -> ToolOutput {
+pub(super) async fn isolate(
+    execution: impl std::future::Future<Output = ToolOutput>,
+) -> ToolOutput {
     AssertUnwindSafe(execution)
         .catch_unwind()
         .await

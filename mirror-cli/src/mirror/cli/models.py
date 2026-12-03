@@ -11,6 +11,7 @@ from typing import Any, cast
 
 import httpx2
 
+from mirror import distribution
 from mirror.cli import reflection
 
 
@@ -45,6 +46,10 @@ WIRE_PROTOCOLS: tuple[tuple[str, str], ...] = (
 )
 
 GEMINI_MODEL = 'gemini-4-argon'
+GEMINI_MODELS = {
+  GEMINI_MODEL: 'Gemini 4 Argon',
+  'gemini-4-neon': 'Gemini 4 Neon',
+}
 GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai'
 GEMINI_REASONING_EFFORTS = ('none', 'low', 'medium', 'high')
 
@@ -59,7 +64,7 @@ _UNVERSIONED_BEAM = 'Beam-501B-A23B'
 
 def default_model(api: str) -> str:
   """The model id a wire protocol starts from when none is named."""
-  if api == 'reflection':
+  if api in ('reflection', 'mirror-server'):
     return 'Beam-1.0-501B-A23B'
   if api == 'gemini':
     return GEMINI_MODEL
@@ -118,7 +123,7 @@ def key_env(api: str) -> str:
 
 def base_env(api: str) -> str | None:
   """The environment variable holding the base URL for a wire protocol."""
-  if api in ('reflection', 'gemini', 'vercel'):
+  if api in ('reflection', 'gemini', 'vercel', 'mirror-server'):
     return None
   if api == 'llama_cpp':
     return 'MIRROR_LLAMA_CPP_BASE_URL'
@@ -157,6 +162,12 @@ def local_base_url(value: str = '') -> str:
 
 def validate_connection(api: str, base_url: str) -> None:
   """Check local provider prerequisites without probing model availability."""
+  if api == 'mirror-server':
+    if base_url:
+      raise ValueError(
+        'Server inference uses the configured Mirror endpoint, not --base-url.'
+      )
+    return
   if api == 'llama_cpp':
     if base_url != MANAGED:
       local_base_url(base_url)
@@ -177,7 +188,7 @@ def validate_connection(api: str, base_url: str) -> None:
     if not os.environ.get('GEMINI_API_KEY', '').strip():
       raise ValueError(
         'Set GEMINI_API_KEY from Google AI Studio and restart Mirror. '
-        'Gemini 4 Argon requires paid API access; a Google AI plan is not an API key.'
+        'Use a key with paid API access; a Google AI plan is not an API key.'
       )
     return
   if api == 'vercel':
@@ -227,13 +238,13 @@ def validate_selection(
     return
   if option.api != 'gemini':
     return
-  if option.model_id != GEMINI_MODEL:
+  if option.model_id not in GEMINI_MODELS:
     raise ValueError(
-      'gemini supports gemini-4-argon only. Select /model gemini.'
+      'Unsupported Gemini model. Select a model from /model gemini.'
     )
   if reasoning_effort not in GEMINI_REASONING_EFFORTS:
     raise ValueError(
-      'Gemini 4 Argon supports provider default, low, medium, or high reasoning. '
+      f'{GEMINI_MODELS[option.model_id]} supports provider default, low, medium, or high reasoning. '
       'Restart with --reasoning-effort medium, or use /effort medium before switching models.'
     )
   if max_tokens is not None and not 0 < max_tokens <= 65_536:
@@ -310,6 +321,7 @@ def load_last_selection() -> ModelOption | None:
     or not model
     or not isinstance(api, str)
     or not isinstance(base_url, str)
+    or (api == 'mirror-server' and not distribution.remote_endpoint())
   ):
     return None
   return ModelOption(model, model, api=api, base_url=base_url)
@@ -339,6 +351,10 @@ def load_models() -> tuple[ModelOption, ...]:
         f'{path}: entry {i} is a {type(entry).__name__}, expected an object'
       )
     entry = cast(dict[str, Any], entry)
+    if (
+      entry.get('api') == 'mirror-server' and not distribution.remote_endpoint()
+    ):
+      continue
     model_id = entry.get('id')
     label = entry.get('label')
     if not isinstance(model_id, str) or not model_id:
@@ -362,8 +378,8 @@ def find_model(model_id: str) -> ModelOption:
   for option in load_models():
     if option.model_id == model_id:
       return option
-  if model_id == GEMINI_MODEL:
-    return ModelOption(model_id, 'Gemini 4 Argon', api='gemini')
+  if model_id in GEMINI_MODELS:
+    return ModelOption(model_id, GEMINI_MODELS[model_id], api='gemini')
   if is_reflection_default(model_id):
     return ModelOption(model_id, 'Reflection', api='reflection')
   return ModelOption(model_id, model_id)

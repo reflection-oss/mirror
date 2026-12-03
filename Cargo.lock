@@ -1428,6 +1428,7 @@ dependencies = [
  "tokio-tungstenite",
  "tonic",
  "tower",
+ "tracing",
  "tree-sitter",
  "tree-sitter-bash",
  "unicode-normalization",
@@ -1445,6 +1446,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "futures-core",
+ "futures-util",
  "hyper-util",
  "mirror-agent",
  "mirror-protocol",
@@ -1454,6 +1456,7 @@ dependencies = [
  "pretty_assertions",
  "prost",
  "prost-types",
+ "pty-process",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1529,6 +1532,7 @@ dependencies = [
  "nix 0.27.1",
  "pretty_assertions",
  "prost",
+ "pty-process",
  "rcgen",
  "reqwest",
  "ring",
@@ -1978,6 +1982,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f94967dc7688f3054c7fac87473ffae4cc4c3904800e2d9f5b857246d8963b0a"
 dependencies = [
  "prost",
+]
+
+[[package]]
+name = "pty-process"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71cec9e2670207c5ebb9e477763c74436af3b9091dd550b9fb3c1bec7f3ea266"
+dependencies = [
+ "rustix",
+ "tokio",
 ]
 
 [[package]]

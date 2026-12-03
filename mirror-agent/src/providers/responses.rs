@@ -630,6 +630,7 @@ fn build_assistant_message(output: Vec<Value>) -> Result<AssistantMessage, LlmEr
                     provider_fields: (!provider_fields.is_empty()).then_some(Struct {
                         fields: provider_fields,
                     }),
+                    ..ToolCall::default()
                 });
             }
             _ => {}

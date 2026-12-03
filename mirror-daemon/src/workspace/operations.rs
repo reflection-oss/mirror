@@ -1,6 +1,6 @@
 //! Provision explicit workspace intent without merging preferences or starting workers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mirror_protocol::daemon::{
     create_workspace_request::Source, AgentLaunch, CreateWorkspaceRequest, SandboxSource,
@@ -45,13 +45,26 @@ pub async fn create_workspace(
     request: CreateWorkspaceRequest,
     launch: Option<AgentLaunch>,
 ) -> Result<Workspace, Status> {
+    let (mut record, fresh) = reserve_workspace(store, request, launch).await?;
+    if !fresh {
+        return Ok(record.workspace);
+    }
+    let result = provision(options, store, &mut record).await;
+    finish_workspace(store, record, result).await
+}
+
+pub async fn reserve_workspace(
+    store: &mut WorkspaceStore,
+    request: CreateWorkspaceRequest,
+    launch: Option<AgentLaunch>,
+) -> Result<(WorkspaceRecord, bool), Status> {
     if Uuid::parse_str(&request.workspace_id).is_err() {
         return Err(Status::invalid_argument("workspace_id must be a UUID"));
     }
     if let Some(record) = store.get(&request.workspace_id) {
         // Retries compare the original intent, not subsequently edited metadata.
         return if record.creation == request {
-            Ok(record.workspace.clone())
+            Ok((record.clone(), false))
         } else {
             Err(Status::already_exists(
                 "workspace ID has different creation parameters",
@@ -98,6 +111,7 @@ pub async fn create_workspace(
             created_at: Some(prost_types::Timestamp::from(std::time::SystemTime::now())),
             preferences: request.preferences.clone(),
             agent_launch: launch,
+            side_chat_origin: None,
             state: WorkspaceState::Provisioning as i32,
             ..Workspace::default()
         },
@@ -111,7 +125,15 @@ pub async fn create_workspace(
         launch.session_id = record.workspace.session_id.clone();
     }
     store.save([record.clone()]).await?;
-    match provision(options, store, &mut record).await {
+    Ok((record, true))
+}
+
+pub async fn finish_workspace(
+    store: &mut WorkspaceStore,
+    mut record: WorkspaceRecord,
+    result: Result<(), Status>,
+) -> Result<Workspace, Status> {
+    match result {
         Ok(()) => record.workspace.state = WorkspaceState::Available as i32,
         Err(error) => {
             record.workspace.state = WorkspaceState::Failed as i32;
@@ -151,12 +173,7 @@ async fn provision(
             record.workspace.is_worktree = is_worktree_directory(&directory).await?;
             directory
         }
-        Some(Source::WorktreeFrom(directory)) => {
-            let checkout = create_worktree(options, directory, Some(&record.workspace.id)).await?;
-            let directory = checkout.directory.clone().into();
-            record.checkout = Some(checkout);
-            directory
-        }
+        Some(Source::WorktreeFrom(_)) => return provision_worktree(options, record).await,
         Some(Source::Sandbox(source)) => {
             let source_directory = source
                 .source_workspace_id
@@ -176,6 +193,27 @@ async fn provision(
         Some(Source::Remote(_)) => return Ok(()),
         None => return Err(Status::invalid_argument("workspace source is required")),
     };
+    save_directory(options, record, directory).await
+}
+
+pub async fn provision_worktree(
+    options: &AgentOptions,
+    record: &mut WorkspaceRecord,
+) -> Result<(), Status> {
+    let Some(Source::WorktreeFrom(source)) = &record.creation.source else {
+        return Err(Status::invalid_argument("worktree source required"));
+    };
+    let checkout = create_worktree(options, source, Some(&record.workspace.id)).await?;
+    let directory = checkout.directory.clone().into();
+    record.checkout = Some(checkout);
+    save_directory(options, record, directory).await
+}
+
+async fn save_directory(
+    options: &AgentOptions,
+    record: &mut WorkspaceRecord,
+    directory: PathBuf,
+) -> Result<(), Status> {
     record.workspace.directory = text(&directory)?.to_owned();
     let database = options.database.clone();
     let session_id = record.workspace.session_id.clone();

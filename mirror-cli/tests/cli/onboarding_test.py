@@ -11,8 +11,10 @@ import pytest
 from mirror.cli import onboarding
 
 
+@pytest.mark.parametrize('server_inference', [False, True])
 def test_first_use_combines_both_notices_and_remembers_acceptance(
   tmp_path: pathlib.Path,
+  server_inference: bool,
 ) -> None:
   prompts: list[str] = []
 
@@ -23,8 +25,11 @@ def test_first_use_combines_both_notices_and_remembers_acceptance(
   path = tmp_path / 'config.json'
   path.write_text(json.dumps({'extensions': {'example': False}}))
   directory = tmp_path / 'project'
-  onboarding.ensure_consent(directory, path=path, confirm=accept)
+  onboarding.ensure_consent(
+    directory, path=path, confirm=accept, server_inference=server_inference
+  )
   assert len(prompts) == 1
+  assert ('No provider API key is needed.' in prompts[0]) == server_inference
   assert onboarding.USAGE_WARNING in prompts[0]
   assert onboarding.FOLDER_WARNING in prompts[0]
   assert repr(str(directory)) in prompts[0]

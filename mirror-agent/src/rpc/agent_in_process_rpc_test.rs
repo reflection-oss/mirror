@@ -66,7 +66,7 @@ async fn service() -> ReactAgentServiceHandle {
         Box::new(executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,

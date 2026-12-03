@@ -11,6 +11,7 @@ fn translates_task_updates_to_runtime_deltas() {
     let responses = service_responses(ReactServiceEvent::TaskUpdated(TaskInfo {
         id: "1234".to_string(),
         tool_name: "bash".to_string(),
+        call_id: Some("call-1".into()),
         display: Some("working".to_string()),
         status: RuntimeTaskStatus::Succeeded,
         started_at,
@@ -27,12 +28,14 @@ fn translates_task_updates_to_runtime_deltas() {
                     tool_name,
                     status,
                     detached: true,
+                    supports_background_task: true,
+                    call_id: Some(call),
                     ..
                 })),
                 ..
             })),
             ..
-        }] if id == "1234"
+        }] if call == "call-1" && id == "1234"
             && tool_name == "bash"
             && *status == ProtocolTaskStatus::Succeeded as i32
     );
@@ -61,6 +64,7 @@ fn preserves_task_timestamps_before_the_unix_epoch() {
     let update = TaskUpdate::from(TaskInfo {
         id: "1234".to_string(),
         tool_name: "bash".to_string(),
+        call_id: Some("call-1".into()),
         display: None,
         status: RuntimeTaskStatus::Running,
         started_at: std::time::UNIX_EPOCH - std::time::Duration::from_secs(1),

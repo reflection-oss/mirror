@@ -1,3 +1,4 @@
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::compaction::active_messages;
@@ -12,6 +13,8 @@ use crate::compaction::{Compactor, CompactorFactory};
 use crate::providers::Completion;
 use crate::providers::CompletionRequest;
 use crate::providers::{session_context_window, ModelProvider, ModelProviderConfig};
+use crate::providers::{CompletionMetadata, CompletionPurpose};
+use crate::tool_executors::tool_trace::{self, ToolTrace};
 use crate::tools::ToolOutput;
 use crate::AgentError;
 use futures_util::StreamExt;
@@ -28,6 +31,7 @@ use mirror_protocol::LogRecord;
 use mirror_protocol::ToolApprovalOutcome;
 use mirror_protocol::ToolCall;
 use mirror_protocol::ToolMessage;
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::providers::Llm;
@@ -37,11 +41,18 @@ use crate::system_prompt::build_system_prompt;
 use crate::system_prompt::SystemPromptConfig;
 use crate::tools::ToolExecutorError;
 use crate::tools::{ToolDefinition, ToolExecutor};
+use crate::AgentApprovalMode;
 use crate::AgentEvent;
+use crate::ApprovalDecision;
 use crate::ApprovalKind;
 use crate::ExecutionContextError;
 use mirror_protocol::SystemPromptReport;
 
+use super::auto_approval;
+use super::auto_approval::AutoApprovalAvailability;
+use super::auto_approval::DenialLimits;
+use super::auto_approval::Verdict;
+use super::Admit;
 use super::ReactContext;
 use super::ReactContextError;
 
@@ -53,8 +64,12 @@ pub struct ReactAgent<Model> {
     context_window_warning: Option<String>,
     compaction_model: Option<Model>,
     compactor_factory: Box<dyn CompactorFactory>,
+    pub compaction_refresh: Option<crate::system_prompt::CompactionRefresh>,
     system_prompt: SystemPromptConfig,
     config: ReactAgentConfig,
+    denials: Mutex<DenialLimits>,
+    executor_request_id: Option<Uuid>,
+    compaction_request_id: Option<Uuid>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -84,14 +99,21 @@ where
             context_window: None,
             context_window_warning: None,
             compaction_model,
+            executor_request_id: None,
+            compaction_request_id: None,
             compactor_factory: Box::new(compactor_factory),
+            compaction_refresh: None,
             system_prompt,
             config,
+            denials: Mutex::default(),
         };
         Ok(agent)
     }
 
-    /// The selection that inference changes apply to.
+    pub(crate) fn auto_approval_availability(&self) -> AutoApprovalAvailability {
+        AutoApprovalAvailability::new(self.inference_provider.clone())
+    }
+
     pub fn default_inference(&self) -> &ModelProviderConfig {
         self.inference_provider.default_config()
     }
@@ -101,6 +123,10 @@ where
     }
 
     fn update_inference(&mut self, config: InferenceConfig) {
+        if self.inference_config.as_ref() != Some(&config) {
+            self.executor_request_id = None;
+            self.compaction_request_id = None;
+        }
         let changed_model = match (
             self.inference_provider
                 .config_for(self.inference_config.as_ref()),
@@ -121,7 +147,6 @@ where
         self.inference_config = Some(config);
     }
 
-    /// Apply pending inference changes and publish usage without starting a turn.
     pub async fn refresh_inference(
         &mut self,
         context: &mut ReactContext,
@@ -142,7 +167,6 @@ where
             .await
     }
 
-    /// The window of the selected model, first waiting for a local one that is still loading.
     pub async fn context_window(&mut self) -> Result<usize, ReactAgentError> {
         let config = self
             .inference_provider
@@ -190,10 +214,6 @@ where
         )?)
     }
 
-    /// Check that the system prompt and tools leave room under the compaction line.
-    ///
-    /// Without compaction the line never limits the prompt, so only the full
-    /// window applies, and `completion_budget` enforces that per step.
     fn validate_budget(
         &self,
         context_window: usize,
@@ -268,10 +288,14 @@ where
             tools: tool_executor.definitions_for(context.execution()),
             max_tokens: None,
             inference: self.inference_config.clone(),
+            metadata: Some(CompletionMetadata {
+                session_id: context.session_id().to_owned(),
+                request_id: Uuid::new_v4(),
+                purpose: CompletionPurpose::Prewarm,
+            }),
         });
     }
 
-    /// Compact on request using the automatic policy, without a completion turn.
     pub async fn compact_now(
         &mut self,
         context: &mut ReactContext,
@@ -280,14 +304,11 @@ where
         if self.config.disable_compaction {
             return Err(AgentError::InvalidInput("compaction is disabled".into()).into());
         }
+        self.compaction_request_id = None;
         let window = self.context_window().await?;
-        self.compact(
-            context,
-            tool_executor,
-            window,
-            self.inference_config.as_ref(),
-        )
-        .await?;
+        let inference = self.inference_config.clone();
+        self.compact(context, tool_executor, window, inference.as_ref())
+            .await?;
         Ok(())
     }
 
@@ -296,30 +317,34 @@ where
         context: &mut ReactContext,
         tool_executor: &dyn ToolExecutor,
     ) -> Result<(), ReactAgentError> {
+        self.executor_request_id = None;
+        self.compaction_request_id = None;
         let mut exceptions = 0;
         let mut retry_delay = Duration::ZERO;
         let mut incomplete_completions = 0;
-        for _iteration in 0..self.config.max_iterations {
+        for iteration in 0..self.config.max_iterations {
             if !retry_delay.is_zero() {
                 tokio::time::sleep(retry_delay).await;
             }
             match self.step(context, tool_executor).await {
                 Ok(StepOutcome::InvalidToolArguments) => {
-                    // Tool feedback is already committed; keep incomplete retries independent.
                     incomplete_completions = 0;
+                    admit_queued_inputs(context, Admit::Steering).await?;
                 }
                 Ok(outcome) => {
                     exceptions = 0;
                     retry_delay = Duration::ZERO;
                     incomplete_completions = 0;
-                    let pending = context.take_pending().await?;
-                    let has_model_input = pending
-                        .iter()
-                        .any(|entry| !entry.to_llm_messages().is_empty());
-                    if !pending.is_empty() {
-                        context.push(AgentEvent::Entries(pending)).await?;
-                    }
-                    if outcome == StepOutcome::Complete && !has_model_input {
+                    let complete = outcome == StepOutcome::Complete;
+                    // A follow-up taken with no iteration left to answer it would be lost.
+                    let another_step = iteration + 1 < self.config.max_iterations;
+                    let admit = if complete && another_step {
+                        Admit::SteeringOrElseFollowUp
+                    } else {
+                        Admit::Steering
+                    };
+                    if !admit_queued_inputs(context, admit).await? && complete {
+                        context.on_turn_end(tool_executor.tools()).await?;
                         return Ok(());
                     }
                     continue;
@@ -370,6 +395,7 @@ where
                 self.config.max_iterations
             ))]))
             .await?;
+        context.on_turn_end(tool_executor.tools()).await?;
         Ok(())
     }
 
@@ -473,7 +499,7 @@ where
     }
 
     async fn maybe_compact(
-        &self,
+        &mut self,
         context: &mut ReactContext,
         tool_executor: &dyn ToolExecutor,
         context_window: usize,
@@ -497,14 +523,14 @@ where
     }
 
     async fn compact(
-        &self,
+        &mut self,
         context: &mut ReactContext,
         tool_executor: &dyn ToolExecutor,
         context_window: usize,
         inference: Option<&InferenceConfig>,
     ) -> Result<Vec<chat_record::Message>, ReactAgentError> {
         let tools = tool_executor.definitions_for(context.execution());
-        let system_prompt = self.snapshot_system_prompt(&tools).await?;
+        let mut system_prompt = self.snapshot_system_prompt(&tools).await?;
         let compactor = self.compactor(context_window, &system_prompt.0, &tools)?;
         context.push(AgentEvent::CompactionStarted).await?;
         let (warnings, request) = compactor.prepare(context.entries());
@@ -520,7 +546,14 @@ where
         let completion = match request {
             Some(mut request) => {
                 request.inference = used_inference.clone();
-                Some(self.summarize(request).await?)
+                request.metadata = Some(CompletionMetadata {
+                    session_id: context.session_id().to_owned(),
+                    request_id: *self.compaction_request_id.get_or_insert_with(Uuid::new_v4),
+                    purpose: CompletionPurpose::Compaction,
+                });
+                let completion = self.summarize(request).await?;
+                self.compaction_request_id = None;
+                Some(completion)
             }
             None => None,
         };
@@ -535,12 +568,48 @@ where
                 );
             compaction.inference = used_inference;
         }
+        // Sample once after summarization. Never wait for a daemon or change the active catalog before append.
+        let pending = self.compaction_refresh.as_ref().and_then(|refresh| {
+            let snapshot = refresh.pending.borrow().clone()?;
+            let mut config = (*refresh.base).clone();
+            config.resolved.as_mut()?.replace_personal(&snapshot);
+            let (prompt, mut report) = build_system_prompt(&config);
+            self.validate_budget(context_window, &prompt, &tools).ok()?;
+            update_tool_report(&mut report, &tools);
+            system_prompt = (prompt, report);
+            Some((snapshot, config))
+        });
         let tool_tokens = estimate_tools(&tools);
         let mut window =
             self.context_window_record(inference.cloned(), system_prompt, Some(compaction));
+        if let Some(agent_message::Payload::ContextWindow(record)) = &mut window.payload {
+            record.refreshed_context = pending
+                .as_ref()
+                .map(|(snapshot, _)| snapshot.clone())
+                .or_else(|| {
+                    context
+                        .entries()
+                        .iter()
+                        .rev()
+                        .find_map(|entry| match &entry.payload {
+                            Some(agent_message::Payload::ContextWindow(w)) => {
+                                w.refreshed_context.clone()
+                            }
+                            _ => None,
+                        })
+                });
+        }
         measure_compaction(context.entries(), &mut window, tool_tokens);
         context.push(AgentEvent::Entries(vec![window])).await?;
+        if let (Some(refresh), Some((_, config))) = (&self.compaction_refresh, pending) {
+            if let Some(resolved) = &config.resolved {
+                refresh.active.send_replace(resolved.clone());
+            }
+            self.system_prompt = config;
+        }
         context.strip_before_active_window()?;
+        // Compaction changes the input, so the next executor call is not a retry.
+        self.executor_request_id = None;
         context
             .push(AgentEvent::ContextUsage(context_usage(
                 context.entries(),
@@ -552,7 +621,7 @@ where
     }
 
     async fn complete(
-        &self,
+        &mut self,
         context: &mut ReactContext,
         tool_executor: &dyn ToolExecutor,
         messages: Vec<chat_record::Message>,
@@ -565,6 +634,11 @@ where
             tools: tool_executor.definitions_for(context.execution()),
             max_tokens: Some(max_tokens.try_into().unwrap_or(u32::MAX)),
             inference: inference.cloned(),
+            metadata: Some(CompletionMetadata {
+                session_id: context.session_id().to_owned(),
+                request_id: *self.executor_request_id.get_or_insert_with(Uuid::new_v4),
+                purpose: CompletionPurpose::Executor,
+            }),
         });
         futures_util::pin_mut!(events);
         let mut final_completion = None;
@@ -619,6 +693,7 @@ where
                 "stream produced no final message".to_string(),
             ));
         };
+        self.executor_request_id = None;
         let elapsed = started.elapsed().as_secs_f64();
         let tokens_per_second = completion.usage.as_ref().and_then(|usage| {
             (elapsed > 0.0 && usage.completion_tokens > 0)
@@ -667,18 +742,44 @@ where
         let batch_id = Uuid::new_v4();
         let execution = context.execution().clone().for_tool_execution();
         let mut decisions = Vec::with_capacity(calls.len());
-        for call in calls {
+        let mut traces = calls
+            .iter()
+            .map(|call| {
+                let tool = call.function.as_ref().and_then(|function| {
+                    tool_executor
+                        .tools()
+                        .iter()
+                        .find(|tool| tool.name() == function.name)
+                });
+                ToolTrace::new(tool.map(AsRef::as_ref), call, &execution)
+            })
+            .collect::<Vec<_>>();
+        for (index, call) in calls.iter().enumerate() {
             let kind = call.function.as_ref().and_then(|function| {
                 if tool_executor.always_asks(&function.name) {
                     Some(ApprovalKind::AlwaysAsk)
-                } else if tool_executor.needs_approval(&function.name) {
+                } else if tool_executor.needs_approval(&function.name, &function.arguments) {
                     Some(ApprovalKind::Ordinary)
                 } else {
                     None
                 }
             });
-            match approve_tool(context, &execution, call, kind).await {
-                Ok(decision) => decisions.push(decision),
+            let approval = self
+                .approve_tool(context, &execution, call, kind)
+                .instrument(traces[index].span.clone())
+                .await;
+            if approval.is_err() {
+                for trace in &mut traces {
+                    trace.finish("error", ());
+                }
+            }
+            match approval {
+                Ok(decision) => {
+                    if !decision.approved {
+                        traces[index].finish("rejected", ());
+                    }
+                    decisions.push(decision);
+                }
                 Err(error @ ReactAgentError::ToolExecutor(ToolExecutorError::PreTool(_))) => {
                     // No call has executed yet; close the entire persisted batch before failing the turn.
                     let replies = calls
@@ -695,9 +796,8 @@ where
             .iter()
             .map(|decision| decision.approved)
             .collect::<Vec<_>>();
-        let outputs = tool_executor
-            .execute(batch_id, calls, &allowed, &execution)
-            .await?;
+        let dispatched = tool_executor.execute(batch_id, calls, &allowed, &execution);
+        let outputs = tool_trace::dispatch(batch_id, traces, &allowed, dispatched).await?;
         if outputs.len() != calls.len() {
             return Err(ToolExecutorError::ResultCount {
                 expected: calls.len(),
@@ -719,6 +819,108 @@ where
             .check_pre_tool_hooks()
             .map_err(ToolExecutorError::from)?;
         Ok(())
+    }
+
+    async fn approve_tool(
+        &self,
+        context: &mut ReactContext,
+        execution: &crate::ExecutionContext,
+        call: &ToolCall,
+        kind: Option<ApprovalKind>,
+    ) -> Result<ApprovalDecision, ReactAgentError> {
+        let decision = if let Some(reason) = execution
+            .review_tool(call)
+            .await
+            .map_err(ToolExecutorError::from)?
+        {
+            ApprovalDecision {
+                reason: Some(reason),
+                ..ApprovalDecision::new(false, ApprovalSource::Unspecified)
+            }
+        } else if let Some(kind) = kind {
+            context
+                .push(AgentEvent::Entries(vec![AgentMessage::tool_approval(
+                    call,
+                    ToolApprovalOutcome::Requested,
+                    ApprovalSource::Unspecified,
+                )]))
+                .await?;
+            if kind == ApprovalKind::Ordinary
+                && context.execution().approval_mode() == AgentApprovalMode::Auto
+            {
+                self.classified_decision(context, call).await?
+            } else {
+                context.execution().approval_decision(call, kind).await?
+            }
+        } else {
+            ApprovalDecision::new(true, ApprovalSource::NotRequired)
+        };
+        let outcome = if decision.approved {
+            ToolApprovalOutcome::Approved
+        } else {
+            ToolApprovalOutcome::Denied
+        };
+        context
+            .push(AgentEvent::Entries(vec![AgentMessage::tool_approval(
+                call,
+                outcome,
+                decision.source,
+            )]))
+            .await?;
+        Ok(decision.acknowledge())
+    }
+
+    async fn classified_decision(
+        &self,
+        context: &mut ReactContext,
+        call: &ToolCall,
+    ) -> Result<ApprovalDecision, ReactAgentError> {
+        let verdict = match self
+            .inference_provider
+            .config_for(self.inference_config.as_ref())
+        {
+            Ok(session) => {
+                auto_approval::classify(
+                    &self.model,
+                    auto_approval::inference(&session),
+                    context.entries(),
+                    call,
+                )
+                .await
+            }
+            Err(_) => Verdict::Unavailable,
+        };
+        let denied = {
+            let mut denials = self
+                .denials
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match verdict {
+                Verdict::Allow => {
+                    denials.allowed();
+                    return Ok(ApprovalDecision::new(true, ApprovalSource::Classifier));
+                }
+                Verdict::Block => denials.deny(),
+                Verdict::Unavailable => false,
+            }
+        };
+        if denied {
+            return Ok(ApprovalDecision {
+                reason: Some(auto_approval::denial_reason()),
+                ..ApprovalDecision::new(false, ApprovalSource::Classifier)
+            });
+        }
+        let decision = context
+            .execution()
+            .approval_decision(call, ApprovalKind::Ordinary)
+            .await?;
+        if decision.approved {
+            self.denials
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .allowed();
+        }
+        Ok(decision)
     }
 
     fn compaction_model(&self) -> &Model {
@@ -801,6 +1003,7 @@ where
                 metadata: None,
                 system_prompt: system_prompt.0,
                 system_prompt_report: Some(system_prompt.1),
+                refreshed_context: None,
                 compaction,
             })),
             ..AgentMessage::default()
@@ -810,7 +1013,6 @@ where
 
 fn has_invalid_arguments(call: &ToolCall) -> bool {
     call.function.as_ref().is_some_and(|function| {
-        // Typed tools treat empty arguments as an empty object.
         !function.arguments.trim().is_empty()
             && serde_json::from_str::<serde_json::Value>(&function.arguments).is_err()
     })
@@ -830,10 +1032,8 @@ fn update_tool_report(report: &mut SystemPromptReport, tools: &[ToolDefinition])
 #[derive(Debug, Clone, Copy)]
 pub struct ReactAgentConfig {
     pub max_iterations: usize,
-    /// Consecutive retryable failures, including all-invalid JSON tool turns; zero disables the limit.
     pub max_exceptions: usize,
     pub compaction_threshold: Option<usize>,
-    /// Keep the complete history and fail on context exhaustion instead of compacting.
     pub disable_compaction: bool,
     pub max_tokens: usize,
     pub tool_result_max_chars: usize,
@@ -916,6 +1116,39 @@ impl ReactAgentError {
     }
 }
 
+/// Commit the queued inputs `admit` allows and report whether they give the
+/// model something to answer.
+async fn admit_queued_inputs(
+    context: &mut ReactContext,
+    admit: Admit,
+) -> Result<bool, ReactAgentError> {
+    let pending = match context.take_inputs(admit).await {
+        Ok(pending) => pending,
+        // A failed read leaves the inbox holding its inputs, so whoever reads
+        // next still finds them.
+        Err(ReactContextError::Store(crate::StoreError::Persistence(error))) => {
+            tracing::warn!(%error, "could not read queued inputs; the turn goes on without them");
+            Vec::new()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    if let Some(inbox) = context.inbox() {
+        let turn = tracing::Span::current();
+        for origin in pending.iter().flat_map(crate::turn_trace::input_origins) {
+            inbox.link_input_origin(&turn, origin);
+        }
+    }
+    // What the hooks add after the inputs can give the model something to answer too.
+    let start = context.entries().len();
+    context.push(AgentEvent::Entries(pending)).await?;
+    Ok(context.entries()[start..]
+        .iter()
+        .any(|entry| !entry.to_llm_messages().is_empty()))
+}
+
 fn chat_record_message(message: chat_record::Message) -> AgentMessage {
     AgentMessage {
         payload: Some(agent_message::Payload::Chat(ChatRecord {
@@ -973,48 +1206,6 @@ fn tool_record(call: &ToolCall, result: ToolOutput) -> AgentMessage {
         })),
         ..AgentMessage::default()
     }
-}
-
-/// Persist permission before acknowledging the decision or allowing execution.
-async fn approve_tool(
-    context: &mut ReactContext,
-    execution: &crate::ExecutionContext,
-    call: &ToolCall,
-    kind: Option<ApprovalKind>,
-) -> Result<crate::ApprovalDecision, ReactAgentError> {
-    let decision = if let Some(reason) = execution
-        .review_tool(call)
-        .await
-        .map_err(ToolExecutorError::from)?
-    {
-        let mut decision = crate::ApprovalDecision::new(false, ApprovalSource::Unspecified);
-        decision.reason = Some(reason);
-        decision
-    } else if let Some(kind) = kind {
-        context
-            .push(AgentEvent::Entries(vec![AgentMessage::tool_approval(
-                call,
-                ToolApprovalOutcome::Requested,
-                ApprovalSource::Unspecified,
-            )]))
-            .await?;
-        context.execution().approval_decision(call, kind).await?
-    } else {
-        crate::ApprovalDecision::new(true, ApprovalSource::NotRequired)
-    };
-    let outcome = if decision.approved {
-        ToolApprovalOutcome::Approved
-    } else {
-        ToolApprovalOutcome::Denied
-    };
-    context
-        .push(AgentEvent::Entries(vec![AgentMessage::tool_approval(
-            call,
-            outcome,
-            decision.source,
-        )]))
-        .await?;
-    Ok(decision.acknowledge())
 }
 
 #[cfg(test)]

@@ -343,6 +343,9 @@ mirror
 - Stop other writers: capture isn't atomic. Inspect failure IDs/paths before retrying.
 
 The daemon starts automatically; quitting only detaches this client.
+Disconnected local workers retire after a one-minute grace period once idle;
+turns, background tasks, tool calls, and approvals keep them alive. History stays
+on disk, ready to reopen. There is no fixed cap on resident workers.
 
 ```bash
 mirror daemon status  # Observe without starting or replacing it.
@@ -377,6 +380,11 @@ tabs. Agents keep working when you switch tabs. `/workspaces` opens a searchable
 workspace picker, and `/status` shows the active conversation and directory.
 Each worktree keeps its own conversation, model, and approval settings. Use
 `/rename <alias>` to give the current worktree a display name.
+
+Terminals supporting the [Program Status Protocol (OSC 7501)](https://www.superlogical.com/rex/docs/build/program-status)
+can show when the selected workspace is working, waiting for input, finished, or
+failed. Mirror reports state changes only; prompts, commands, and replies stay out
+of the status record.
 
 ### Sandbox workspaces
 
@@ -436,7 +444,8 @@ shows F2 by default.
 
 | Key                 | Action                                                           |
 | ------------------- | ---------------------------------------------------------------- |
-| `Enter`             | Send the prompt                                                  |
+| `Enter`             | Send the prompt; during work it joins after the current step     |
+| `Alt+Enter`         | Send a follow-up, held until Mirror would otherwise stop         |
 | `Ctrl+J`            | Insert a newline when command completion is closed               |
 | `Shift+Enter`       | Insert a newline when the terminal reports modified Enter        |
 | `\` then `Enter`    | Replace the preceding backslash with a newline                    |
@@ -458,6 +467,18 @@ macOS Terminal cannot distinguish it from Enter; use `Ctrl+J` or `\` then `Enter
 
 Shortcuts depend on the active menu or prompt. You can change them in
 [`~/.mirror/keybindings.json`](https://github.com/reflection-oss/mirror/blob/main/mirror-cli/docs/configuration.md#keybindings).
+
+## Experimental goals
+
+Goals are available in local terminal and desktop chats without configuration:
+
+- `/goal <objective>` starts an objective; `/goal` shows its status without calling the model.
+- In the CLI, use `/goal pause`, `/goal resume`, or `/goal clear`. On desktop, search for **goal** in the command palette.
+- The worker stops on a reported completion or blocker. It pauses on interruption, worker restart, or after eight goal turns. Resume starts a new eight-turn allowance. Tool approvals are unchanged.
+
+`mirror exec` (including `mirror PROMPT`) leaves goals disabled: evals get neither `update_goals` nor goal continuation prompts. In workers started with goals enabled, the `update_goals` schema stays in the tool list across goal changes so the prompt prefix stays stable. Calls require an active goal.
+
+CLI and desktop send ordinary extension inputs. Only the Rust worker writes `mirror.goal` snapshots. The latest flagged snapshot survives compaction; a clear replaces it with an empty snapshot. Steering prompts are separate and are not retained as extension state.
 
 ## Noninteractive use
 
@@ -523,8 +544,11 @@ should serve.
   sessions start on; without it they use the server's default.
 - Provider credentials stay on the server. Only the usage notice must already
   be accepted, because no local folder is opened. As with any remote session,
-  your personal instructions under `~/.mirror` go to the server when the
-  session starts; the folder's own files do not.
+  the daemon snapshots `~/.mirror/AGENTS.md` (or `CLAUDE.md`) and the skill
+  definitions under `~/.mirror/skills` when the session starts. These are
+  agent context, not sandbox files; scripts and other skill assets stay local.
+  When compaction starts, the owner's connected daemon sends a fresh snapshot.
+  Compaction never waits: a late update applies at the next compaction.
 
 ## Customize Mirror
 

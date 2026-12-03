@@ -17,6 +17,7 @@ class Failure(component.Component):
       state.lifecycle.failure,
       state.lifecycle.disconnect_reason,
       state.lifecycle.synchronizing,
+      state.lifecycle.suggest_daemon_restart,
     )
 
   @override
@@ -43,7 +44,11 @@ class Failure(component.Component):
       )
     elif error is not None:
       message = f'Agent error: {error}'
-      hint = 'Press Enter to retry.'
+      hint = (
+        'Press Enter to retry, or run /daemon-restart.'
+        if state.lifecycle.suggest_daemon_restart
+        else 'Press Enter to retry.'
+      )
     else:
       return containers.Window(height=0)
     return containers.HSplit([

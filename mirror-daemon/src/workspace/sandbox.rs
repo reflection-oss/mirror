@@ -65,6 +65,58 @@ impl Workspace for Sandbox {
         )
     }
 
+    async fn terminal(
+        &self,
+        size: mirror_protocol::daemon::TerminalSize,
+        input: super::TerminalInput,
+        output: &super::TerminalOutput,
+        lease: &mut crate::ExecutionLease,
+    ) -> Result<(), Status> {
+        if lease.is_closed() || output.is_closed() {
+            return Err(Status::cancelled("terminal attachment closed"));
+        }
+        let mut transport = sandbox_command(&self.local.options);
+        let mut child = transport
+            .args(["sandbox", "connect"])
+            .arg(sandbox_configuration_json(&self.configuration)?)
+            .arg(&self.local.directory)
+            .spawn()
+            .map_err(|_| Status::unavailable("could not start guest transport"))?;
+        let reader = child
+            .stdout
+            .take()
+            .ok_or_else(|| Status::internal("guest output unavailable"))?;
+        let writer = child
+            .stdin
+            .take()
+            .ok_or_else(|| Status::internal("guest input unavailable"))?;
+        let connect = mirror_sandbox::connect(reader, writer, tokio::sync::watch::channel(false).0);
+        let client = tokio::select! {
+            _ = lease.closed() => return Err(Status::cancelled("attachment closed")),
+            _ = output.closed() => return Err(Status::cancelled("terminal closed")),
+            result = tokio::time::timeout(Duration::from_secs(30), connect) => result.map_err(|_| Status::deadline_exceeded("guest transport timed out"))?.map_err(|_| Status::unavailable("guest transport unavailable"))?,
+        };
+        let result = super::guest_terminal::run(
+            client,
+            tonic::metadata::MetadataMap::new(),
+            size,
+            input,
+            output,
+            lease,
+        )
+        .await;
+        let _ = child.kill().await;
+        if matches!(
+            &result,
+            Err(mirror_sandbox::SandboxTransportError::OutcomeUnknown(_))
+        ) {
+            let mut quarantine = sandbox_command(&self.local.options);
+            quarantine.args(["sandbox", "quarantine", &self.configuration.id]);
+            run_workspace_command(quarantine, &[], Duration::from_secs(90)).await?;
+        }
+        result.map_err(super::guest_terminal::status)
+    }
+
     async fn stop(&self) -> Result<(), Status> {
         prepare_runtime(&self.local.options).await?;
         let mut command = sandbox_command(&self.local.options);
@@ -419,3 +471,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "sandbox_terminal_test.rs"]
+mod terminal_tests;

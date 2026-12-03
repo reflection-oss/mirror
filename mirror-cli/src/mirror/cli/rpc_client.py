@@ -30,7 +30,13 @@ from mirror.protocol import (
 
 from mirror import config
 from mirror.cli import host_tools as _host_tools
-from mirror.cli import models, safety, session_continuity, system_prompt
+from mirror.cli import (
+  models,
+  native_trace,
+  safety,
+  session_continuity,
+  system_prompt,
+)
 
 _MAX_MESSAGE_SIZE = 10 * 1024 * 1024
 GRPC_CHANNEL_OPTIONS = (
@@ -83,6 +89,9 @@ def _transient(error: grpc.aio.AioRpcError) -> bool:
       grpc.StatusCode.RESOURCE_EXHAUSTED,
       'supervisor ingress is full or closed',
     ),
+    (grpc.StatusCode.RESOURCE_EXHAUSTED, 'remote startup limit reached'),
+    (grpc.StatusCode.RESOURCE_EXHAUSTED, 'live session limit reached'),
+    (grpc.StatusCode.RESOURCE_EXHAUSTED, 'attachment limit reached'),
     (grpc.StatusCode.ALREADY_EXISTS, 'client already attached'),
     (grpc.StatusCode.CANCELLED, 'daemon stopped'),
   )
@@ -183,8 +192,11 @@ class WorkerConfiguration:
       base_url = model_base_url or self.values.get('base_url')
       # An explicit empty URL clears the worker's previous endpoint selection.
       inference.base_url = str(base_url or '')
-    elif remote_api := self.values.get('remote_model_api'):
-      inference.api = str(remote_api)
+    else:
+      if remote_api := self.values.get('remote_model_api'):
+        inference.api = str(remote_api)
+      if remote_base_url := self.values.get('remote_model_base_url'):
+        inference.base_url = str(remote_base_url)
     if speed == 'fast' and models.supports_fast_mode(inference.api):
       extra_body = (
         {'speed': 'fast'}
@@ -209,7 +221,7 @@ class WorkerConfiguration:
     """Return the configuration for restarting an opened session."""
     return self.updated({
       'create_session': False,
-      'escalate_session': False,
+      'act_for_me': False,
       'allow_workspace_mismatch': True,
       'require_new_worker': False,
     })
@@ -238,6 +250,19 @@ class _AgentRPCStub(Protocol):
     *,
     metadata: Sequence[tuple[str, str]] = (),
   ) -> Awaitable[agent_pb2.CallToolResponse]: ...
+
+
+@dataclasses.dataclass(frozen=True)
+class _HistoryReader:
+  stub: _AgentRPCStub
+  metadata: Sequence[tuple[str, str]]
+
+  def GetMessages(  # noqa: N802, generated RPC name
+    self, request: agent_pb2.GetMessagesRequest
+  ) -> Awaitable[agent_pb2.GetMessagesResponse]:
+    return asyncio.wait_for(
+      self.stub.GetMessages(request, metadata=self.metadata), timeout=30
+    )
 
 
 class _MirrorRPCStub(Protocol):
@@ -358,6 +383,7 @@ class Client:
     on_settings_error: Callable[[str], None] = _logger.warning,
     on_closed: Callable[[], Awaitable[None]] | None = None,
     on_reconnect: Callable[[str | None], None] | None = None,
+    on_startup_retry: Callable[[str], None] = _logger.warning,
     on_disconnect: ErrorHandler | None = None,
     resynchronize: bool = False,
     web_provider: str | None = None,
@@ -374,6 +400,7 @@ class Client:
     self._on_settings_error = on_settings_error
     self._on_closed = on_closed
     self._on_reconnect = on_reconnect
+    self._on_startup_retry = on_startup_retry
     self._on_disconnect = on_disconnect or on_error
     # Opt-in consumers handle replay_start/state_restored as display replacement.
     self._resynchronize = resynchronize
@@ -542,6 +569,7 @@ class Client:
         await callback()
 
     while not self._closing:
+      initial_connection = self._reconnect is None
       try:
         async with asyncio.timeout_at(
           deadline if self._disconnect_reason else None
@@ -565,7 +593,7 @@ class Client:
         )
         if self._disconnect_reason:
           self._disconnect_reason = None
-          if self._on_reconnect is not None:
+          if not initial_connection and self._on_reconnect is not None:
             self._on_reconnect(None)
         if ready is not None:
           ready.set()
@@ -578,7 +606,15 @@ class Client:
       except (
         Exception
       ) as error:  # The subscription supervisor owns terminal reporting.
-        await self._disconnect()
+        starting = started is not None and not started.done()
+        initial_admission = (
+          starting and self._channel is None and self._reconnect is None
+        )
+        if initial_admission:
+          # No stream has consumed this outbox: these commands have never been sent.
+          await self._transport.close()
+        else:
+          await self._disconnect()
         if (
           isinstance(error, grpc.aio.AioRpcError)
           and self._metadata
@@ -586,11 +622,8 @@ class Client:
           and error.details() == 'workspace closed'
         ):
           error = WorkspaceClosed('Workspace closed.')
-        if manual and started is not None and not started.done():
-          started.set_exception(error)
-          return
         transient = isinstance(error, AttachmentLost) or (
-          self._disconnect_reason is not None
+          (starting or self._disconnect_reason is not None)
           and (
             isinstance(error, TimeoutError)
             or isinstance(error, grpc.aio.AioRpcError)
@@ -608,15 +641,18 @@ class Client:
             deadline = loop.time() + 45
           # Pending daemon reservations expire after 30s; a reconnect must outlast them.
           if (
-            self._reconnect is not None
+            (initial_admission or self._reconnect is not None)
             and attempts < 10
             and loop.time() < deadline
           ):
-            if self._on_reconnect is not None:
+            if initial_admission:
+              self._on_startup_retry(self._disconnect_reason)
+            elif self._on_reconnect is not None:
               self._on_reconnect(self._disconnect_reason)
             await asyncio.sleep(min(0.25 * 2**attempts, 5))
             attempts += 1
-            replay, wait_for_attachment = True, True
+            if self._reconnect is not None:
+              replay, wait_for_attachment = True, True
             continue
         if started is not None and not started.done():
           started.set_exception(
@@ -824,6 +860,17 @@ class Client:
     )
     return await self._get_messages(stub)
 
+  async def export_native_history(
+    self, destination: pathlib.Path
+  ) -> native_trace.ExportSummary:
+    """Export committed typed history after the caller has quiesced the session."""
+    if self._channel is None:
+      raise RuntimeError('AgentRPC client is not connected')
+    stub = cast(_AgentRPCStub, agent_pb2_grpc.AgentRPCStub(self._channel))
+    return await native_trace.export_native_history(
+      _HistoryReader(stub, self._metadata), self._conversation_id, destination
+    )
+
   @property
   def execution_host(self) -> bool:
     """Whether this attachment owns the worker's client-local execution routes."""
@@ -843,6 +890,7 @@ class Client:
     if registry is not None and registry.has(name):
       context = _host_tools.ExecutionContext(
         origin=_host_tools.CallOrigin.EXTENSION,
+        session_id=self._conversation_id,
       )
       return await registry.execute(
         name, json.dumps(arguments), context=context
@@ -1249,7 +1297,13 @@ class Client:
       result = _host_tools.ToolResult('host tool session is unavailable', False)
     else:
       result = await host_tools_registry.execute(
-        call.function.name, call.function.arguments
+        call.function.name,
+        call.function.arguments,
+        _host_tools.ExecutionContext(
+          session_id=self._conversation_id,
+          tool_call_id=call.parent_tool_call_id or None,
+          dispatch_id=call.id,
+        ),
       )
     await requests.put(
       agent_pb2.ClientMessage(

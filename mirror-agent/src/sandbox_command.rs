@@ -25,6 +25,8 @@ enum SandboxCommand {
         #[arg(long, requires = "check_tools")]
         ripgrep_archive: bool,
     },
+    /// Replace the launcher with the validated guest sandboxd transport on stdio.
+    Connect { config: String, workspace: PathBuf },
     /// Stream a process; keep its completion evidence outside the guest mount.
     Exec {
         config: String,
@@ -75,6 +77,18 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             return Ok(());
+        }
+        SandboxCommand::Connect { config, workspace } => {
+            use std::os::unix::process::CommandExt;
+            let config: SandboxConfig = serde_json::from_str(&config)?;
+            let provider = config.provider(&workspace).await?;
+            let command = provider
+                .sandboxd_command(
+                    &sandbox_name(config.id),
+                    workspace.to_str().ok_or("workspace is not UTF-8")?,
+                )
+                .await?;
+            return Err(command.into_std().exec().into());
         }
         SandboxCommand::Exec {
             config,

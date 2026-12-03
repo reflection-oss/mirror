@@ -95,6 +95,15 @@ class Stream(io.TextIOBase):
       self.original.flush()
 
 
+def _write_cell(output: vt100.Vt100_Output, escape: str, char: str) -> None:
+  if escape:
+    output.write_raw(escape)
+  output.write(char)
+  # OSC 8 survives SGR resets and cursor motion; links on screen cells do not.
+  if '\x1b]8;' in escape:
+    output.write_raw('\x1b]8;;\x1b\\')
+
+
 class Renderer(renderer.Renderer):
   """Use the framework's screen, mouse handlers, styles, and lifecycle unchanged."""
 
@@ -201,9 +210,8 @@ class Renderer(renderer.Renderer):
         if value != last:
           encoder.set_attributes(value, app.color_depth)
           last = value
-        if escape := rendered.zero_width_escapes[y].get(x):
-          encoder.write_raw(escape)
-        encoder.write(cell.char)
+        escape = rendered.zero_width_escapes[y].get(x, '')
+        _write_cell(encoder, escape, cell.char)
         if (
           position is not None
           and position.ypos <= y < position.ypos + position.height
@@ -214,8 +222,7 @@ class Renderer(renderer.Renderer):
           overlay_encoder = vt100.Vt100_Output(extra, self.output.get_size)
           overlay_encoder.cursor_goto(y + 1, x + 1)
           overlay_encoder.set_attributes(value, app.color_depth)
-          overlay_encoder.write_raw(rendered.zero_width_escapes[y].get(x, ''))
-          overlay_encoder.write(cell.char)
+          _write_cell(overlay_encoder, escape, cell.char)
           overlay_encoder.flush()
           overlay += extra.getvalue()
           occlusions.append(

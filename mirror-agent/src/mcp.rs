@@ -16,6 +16,8 @@ use crate::tools::{
 };
 use crate::ExecutionContext;
 
+mod harness_feedback;
+mod local_harness_feedback;
 mod local_mcp_credentials;
 mod local_mcp_discovery;
 mod mcp_client;
@@ -23,6 +25,11 @@ mod mcp_credentials;
 mod mcp_discovery;
 mod mcp_router;
 mod mcp_tool;
+pub use harness_feedback::{
+    service_harness_feedback_tool, FeedbackCandidate, FeedbackReport, FeedbackRequest,
+    FeedbackResponse, FeedbackService, HarnessFeedbackConfig,
+};
+pub use local_harness_feedback::LocalHarnessFeedback;
 pub use local_mcp_credentials::*;
 pub use local_mcp_discovery::*;
 pub use mcp_client::*;

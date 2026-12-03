@@ -1,9 +1,8 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use mirror_protocol::mirror::mirror_rpc_server;
 use mirror_protocol::mirror::DeleteSessionRequest;
 use mirror_protocol::mirror::DeleteSessionResponse;
-use mirror_protocol::mirror::ForkSessionRequest;
 use mirror_protocol::mirror::ForkSessionResponse;
 use mirror_protocol::mirror::GetSessionRequest;
 use mirror_protocol::mirror::GetSessionResponse;
@@ -14,6 +13,7 @@ use mirror_protocol::mirror::StartSessionRequest;
 use mirror_protocol::mirror::StartSessionResponse;
 use mirror_protocol::mirror::WatchSessionsRequest;
 use mirror_protocol::mirror::WatchSessionsResponse;
+use mirror_protocol::mirror::{fork_excerpt, ForkSessionRequest, ForkSnapshot};
 use mirror_protocol::mirror::{ForkWorkspaceRequest, ForkWorkspaceResponse};
 use tonic::Request;
 use tonic::Response;
@@ -152,11 +152,6 @@ impl mirror_rpc_server::MirrorRpc for LocalMirrorRpc {
             }
             Err(_) => return Err(Status::invalid_argument("unknown session scope")),
         }
-        if request.at_entry_id.is_empty() == request.after_entry_id.is_empty() {
-            return Err(Status::invalid_argument(
-                "specify exactly one fork boundary",
-            ));
-        }
         let session_id = if request.session_id.is_empty() {
             Uuid::new_v4().simple().to_string()
         } else {
@@ -164,8 +159,37 @@ impl mirror_rpc_server::MirrorRpc for LocalMirrorRpc {
                 .map_err(|_| Status::invalid_argument("child session ID must be a UUID"))?;
             request.session_id.clone()
         };
+        let snapshot = match (
+            request.at_entry_id.as_str(),
+            request.after_entry_id.as_str(),
+            request.snapshot,
+        ) {
+            ("", "", Some(snapshot)) if !snapshot.after_entry_id.is_empty() => Some((
+                snapshot,
+                self.service
+                    .settings()
+                    .await
+                    .map_err(|_| Status::unavailable("parent disconnected"))?,
+            )),
+            ("", id, None) | (id, "", None) if !id.is_empty() => None,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "specify exactly one fork boundary",
+                ))
+            }
+        };
         let database = self.database.clone();
         let session_id = tokio::task::spawn_blocking(move || {
+            if let Some((snapshot, settings)) = snapshot {
+                fork_snapshot(
+                    &database,
+                    &request.source_session_id,
+                    &session_id,
+                    snapshot,
+                    settings,
+                )?;
+                return Ok(session_id);
+            }
             if request.after_entry_id.is_empty() {
                 SQLiteStore::fork(
                     &database,
@@ -174,7 +198,7 @@ impl mirror_rpc_server::MirrorRpc for LocalMirrorRpc {
                     &session_id,
                 )
             } else {
-                SQLiteStore::fork_after_response(
+                SQLiteStore::fork_after_entry(
                     &database,
                     &request.source_session_id,
                     &request.after_entry_id,
@@ -188,6 +212,57 @@ impl mirror_rpc_server::MirrorRpc for LocalMirrorRpc {
         .map_err(|error| Status::internal(format!("local fork task failed: {error}")))??;
         Ok(Response::new(ForkSessionResponse { session_id }))
     }
+}
+
+fn fork_snapshot(
+    database: &Path,
+    parent: &str,
+    child: &str,
+    snapshot: ForkSnapshot,
+    settings: crate::LiveSettings,
+) -> Result<(), Status> {
+    use mirror_protocol::{agent_message, chat_record, AgentMessage, AssistantMessage, ChatRecord};
+    let after = snapshot.after_entry_id;
+    let entries =
+        SQLiteStore::context_through_entry(database, parent, &after).map_err(fork_status)?;
+    let mut history = crate::history_repairs(&entries)
+        .map_err(|_| Status::failed_precondition("could not snapshot unfinished tools"))?;
+    let mut policy = crate::ToolAccess {
+        disabled: settings.disabled_tools,
+    }
+    .record();
+    policy.inference = settings.inference;
+    history.push(policy);
+    for (index, excerpt) in snapshot.tail.into_iter().enumerate() {
+        let message = match excerpt
+            .content
+            .ok_or_else(|| Status::invalid_argument("empty snapshot excerpt"))?
+        {
+            fork_excerpt::Content::AssistantText(text) => {
+                chat_record::Message::Assistant(AssistantMessage {
+                    content: Some(text),
+                    ..Default::default()
+                })
+            }
+            fork_excerpt::Content::User(input) => {
+                let user = mirror_protocol::UserMessage::from(input);
+                crate::validate_user_attachments(&user)
+                    .map_err(|_| Status::invalid_argument("invalid snapshot attachments"))?;
+                chat_record::Message::User(user)
+            }
+        };
+        history.push(AgentMessage {
+            id: format!("{child}:snapshot:{index}"),
+            payload: Some(agent_message::Payload::Chat(ChatRecord {
+                message: Some(message),
+                success: true,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+    }
+    SQLiteStore::fork_with_history(database, parent, &after, child, &mut history)
+        .map_err(fork_status)
 }
 
 fn single_session() -> Status {

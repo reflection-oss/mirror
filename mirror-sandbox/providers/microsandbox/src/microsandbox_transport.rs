@@ -50,15 +50,12 @@ impl MicrosandboxProvider {
             ))),
         }
     }
-}
-
-#[async_trait]
-impl SandboxTransport for MicrosandboxProvider {
-    async fn connect(
+    /// Open sandboxd on a checked, already running VM; never start or repair the VM here.
+    pub async fn sandboxd_command(
         &self,
         name: &str,
         workspace: &str,
-    ) -> Result<SandboxdStream, SandboxTransportError> {
+    ) -> Result<tokio::process::Command, SandboxTransportError> {
         // `sandboxd` runs as root in the guest, so its tools are confined only
         // by the workspace it is given.
         if Path::new(workspace) != self.config.workspace {
@@ -68,14 +65,27 @@ impl SandboxTransport for MicrosandboxProvider {
             )));
         }
         self.require_running(name).await?;
-        let process = self
-            .msb
-            .command()
+        let mut command = self.msb.command();
+        command
             .args(["exec", "--quiet", "--stream", "--env"])
             .arg(format!("{SANDBOXD_WORKSPACE_VARIABLE}={workspace}"))
             .arg("--env")
             .arg(format!("{SANDBOXD_REFRESH_FILE_CACHE_VARIABLE}=1"))
-            .args([name, "--", SANDBOXD_PATH, "serve"])
+            .args([name, "--", SANDBOXD_PATH, "serve"]);
+        Ok(command)
+    }
+}
+
+#[async_trait]
+impl SandboxTransport for MicrosandboxProvider {
+    async fn connect(
+        &self,
+        name: &str,
+        workspace: &str,
+    ) -> Result<SandboxdStream, SandboxTransportError> {
+        let process = self
+            .sandboxd_command(name, workspace)
+            .await?
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

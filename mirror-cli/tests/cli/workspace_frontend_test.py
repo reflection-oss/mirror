@@ -45,7 +45,7 @@ class _Agent:
     self.closed_event = asyncio.Event()
     self.errors: list[str] = []
     self.submitted: list[str] = []
-    self.escalations = 0
+    self.on_behalf_grants = 0
 
   @property
   def model_selection(self) -> models.ModelOption:
@@ -78,8 +78,8 @@ class _Agent:
   def submit_message(self, message: agent_pb2.UserMessage) -> None:
     self.submitted.append(message.content)
 
-  def escalate(self) -> None:
-    self.escalations += 1
+  def act_for_me(self) -> None:
+    self.on_behalf_grants += 1
 
   async def fork_workspace(
     self, session_id: str, directory: pathlib.Path | None, name: str
@@ -192,7 +192,7 @@ async def test_workspace_speed_survives_preferences_update_and_reopen(
 
 
 @pytest.mark.asyncio
-async def test_controller_escalates_only_the_remote_sessions_it_is_asked_to(
+async def test_controller_acts_for_me_only_in_the_remote_sessions_it_is_asked_to(
   tmp_path: pathlib.Path,
   workspace_client: daemon_client.Client,
   workspace_snapshot: daemon_pb2.WatchWorkspacesResponse,
@@ -218,24 +218,24 @@ async def test_controller_escalates_only_the_remote_sessions_it_is_asked_to(
     asyncio.get_running_loop().call_soon(
       response.set_result, workspace_snapshot
     )
-    assert await controller.create_remote('Release', escalated=True) == 0
+    assert await controller.create_remote('Release', act_for_me=True) == 0
     assert (
       await controller.create_remote(
-        'aaaaaaaa-0000-0000-0000-000000000000', escalated=True
+        'aaaaaaaa-0000-0000-0000-000000000000', act_for_me=True
       )
       == 1
     )
     assert await controller.create_remote('Plain') == 2
     assert (
       await controller.create_remote(
-        'aaaaaaaa-0000-0000-0000-000000000000', escalated=True
+        'aaaaaaaa-0000-0000-0000-000000000000', act_for_me=True
       )
       == 1
     )
-    assert factory.agents[0].spec.config['escalate_session'] is True
-    assert factory.agents[1].spec.config['escalate_session'] is True
-    assert factory.agents[2].spec.config['escalate_session'] is False
-    assert [agent.escalations for agent in factory.agents] == [0, 1, 0]
+    assert factory.agents[0].spec.config['act_for_me'] is True
+    assert factory.agents[1].spec.config['act_for_me'] is True
+    assert factory.agents[2].spec.config['act_for_me'] is False
+    assert [agent.on_behalf_grants for agent in factory.agents] == [0, 1, 0]
   finally:
     await controller.close()
 

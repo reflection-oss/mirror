@@ -18,6 +18,7 @@ pub async fn update_workspace(
         .get(&request.workspace_id)
         .ok_or_else(|| Status::not_found("workspace not found"))?
         .clone();
+    record.check_not_creating_worktree()?;
     for field in &fields.paths {
         patch(&mut record.workspace, &request, field)?;
     }

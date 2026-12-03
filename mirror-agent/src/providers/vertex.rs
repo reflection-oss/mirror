@@ -199,8 +199,8 @@ mod tests {
 
     use super::*;
     use crate::providers::ModelApi;
-    use crate::tools::web_test_server::TestResponse;
-    use crate::tools::web_test_server::TestServer;
+    use crate::tools::web::web_test_server::TestResponse;
+    use crate::tools::web::web_test_server::TestServer;
 
     const ENDPOINT: &str =
         "https://aiplatform.googleapis.com/v1/projects/example-project/locations/global/endpoints/openapi";

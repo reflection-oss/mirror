@@ -11,6 +11,7 @@ use futures_util::StreamExt;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+use tracing::Span;
 
 use crate::tools::ToolOutput;
 
@@ -36,6 +37,8 @@ pub struct TaskManagerHandle {
 pub struct TaskInfo {
     /// Conversation-local task identifier.
     pub id: String,
+    /// Transcript call that started the task, when available.
+    pub call_id: Option<String>,
     /// Tool that started the task.
     pub tool_name: String,
     /// Latest terminal summary.
@@ -105,12 +108,14 @@ pub struct TaskContext {
 
 struct Task {
     id: String,
+    call_id: Option<String>,
     tool_name: String,
     display: Option<String>,
     started_at: SystemTime,
     behavior: TaskBehavior,
     log: Vec<TaskLogEntry>,
     state: TaskState,
+    delivery: Span,
 }
 
 enum TaskState {
@@ -139,7 +144,9 @@ enum Cancellation {
 pub(crate) enum TaskEvent {
     Updated(TaskInfo),
     Agent(TaskInfo, Box<crate::AgentEvent>),
-    Finished(TaskInfo, ToolOutput),
+    /// A detached result and the span to admit it under, disabled unless the
+    /// work called `TaskContext::trace_delivery`.
+    Finished(TaskInfo, ToolOutput, Span),
 }
 
 impl Default for TaskManagerHandle {
@@ -177,9 +184,27 @@ impl TaskManagerHandle {
         F: FnOnce(TaskContext) -> Fut,
         Fut: Future<Output = ToolOutput> + Send + 'static,
     {
+        self.spawn_for_call(None, tool_name, display, behavior, work)
+            .await
+    }
+
+    /// Associate task updates with their transcript row, including on reattach.
+    pub(crate) async fn spawn_for_call<F, Fut>(
+        &self,
+        call_id: Option<&str>,
+        tool_name: impl Into<String>,
+        display: Option<String>,
+        behavior: TaskBehavior,
+        work: F,
+    ) -> Result<String, TaskError>
+    where
+        F: FnOnce(TaskContext) -> Fut,
+        Fut: Future<Output = ToolOutput> + Send + 'static,
+    {
         let (cancel, cancelled) = oneshot::channel();
         let task_id = self
             .request(|response| Command::Spawn {
+                call_id: call_id.map(str::to_owned),
                 tool_name: tool_name.into(),
                 display,
                 behavior,
@@ -274,9 +299,9 @@ impl TaskManagerHandle {
         .await
     }
 
-    /// Detach every running foreground task.
-    pub async fn detach_foreground(&self) -> Result<usize, TaskError> {
-        self.request(|response| Command::DetachForeground { response })
+    /// Release the named task’s wait, or all foreground waits when no ID is supplied.
+    pub async fn detach_foreground(&self, task_id: Option<String>) -> Result<usize, TaskError> {
+        self.request(|response| Command::DetachForeground { task_id, response })
             .await
     }
 
@@ -328,6 +353,22 @@ impl TaskContext {
         });
     }
 
+    /// Trace a detached result's delivery back to `producer`.
+    ///
+    /// The delivery span is a linked root so the producer can close before
+    /// the conversation admits the result.
+    pub(crate) fn trace_delivery(&self, producer: &Span) {
+        let span = tracing::info_span!(
+            parent: None, "task.delivery",
+            task.id = self.task_id.as_str(),
+        );
+        span.follows_from(producer);
+        let _ = self.commands.send(Command::Delivery {
+            task_id: self.task_id.clone(),
+            span,
+        });
+    }
+
     /// Append an inspectable task log entry.
     pub fn log(&self, kind: impl Into<String>, content: impl Into<String>) {
         let _ = self.commands.send(Command::Log {
@@ -362,6 +403,7 @@ enum Command {
         event: Box<crate::AgentEvent>,
     },
     Spawn {
+        call_id: Option<String>,
         tool_name: String,
         display: Option<String>,
         behavior: TaskBehavior,
@@ -397,6 +439,7 @@ enum Command {
         task_id: String,
     },
     DetachForeground {
+        task_id: Option<String>,
         response: oneshot::Sender<usize>,
     },
     Display {
@@ -407,6 +450,10 @@ enum Command {
         task_id: String,
         kind: String,
         content: String,
+    },
+    Delivery {
+        task_id: String,
+        span: Span,
     },
     Finish {
         task_id: String,
@@ -490,6 +537,7 @@ impl TaskManager {
     fn handle(&mut self, command: Command) {
         match command {
             Command::Spawn {
+                call_id,
                 tool_name,
                 display,
                 behavior,
@@ -507,8 +555,14 @@ impl TaskManager {
                         return;
                     }
                 };
-                self.tasks
-                    .push(Task::new(id.clone(), tool_name, display, behavior, cancel));
+                self.tasks.push(Task::new(
+                    id.clone(),
+                    call_id,
+                    tool_name,
+                    display,
+                    behavior,
+                    cancel,
+                ));
                 if response.send(Ok(id.clone())).is_err() {
                     self.tasks.retain(|task| task.id != id);
                 } else if let Some(task) = Self::task(&self.tasks, &id) {
@@ -550,8 +604,8 @@ impl TaskManager {
                 self.request_cancel(&task_id, response);
             }
             Command::CancelForeground { task_id } => self.cancel_foreground(&task_id),
-            Command::DetachForeground { response } => {
-                let detached = self.detach_foreground();
+            Command::DetachForeground { task_id, response } => {
+                let detached = self.detach_foreground(task_id.as_deref());
                 let _ = response.send(detached);
             }
             Command::AgentEvent { task_id, event } => {
@@ -565,6 +619,11 @@ impl TaskManager {
                 kind,
                 content,
             } => self.log(&task_id, kind, content),
+            Command::Delivery { task_id, span } => {
+                if let Some(task) = Self::task_mut(&mut self.tasks, &task_id) {
+                    task.delivery = span;
+                }
+            }
             Command::Finish { task_id, result } => self.finish(&task_id, result),
             Command::Cancel { task_id } => self.cancel(&task_id),
             Command::Close { response } => {
@@ -652,10 +711,10 @@ impl TaskManager {
         }
     }
 
-    fn detach_foreground(&mut self) -> usize {
+    fn detach_foreground(&mut self, task_id: Option<&str>) -> usize {
         let mut count = 0;
         for task in &mut self.tasks {
-            if task.detach() {
+            if task_id.is_none_or(|id| task.id == id) && task.detach() {
                 let _ = self.events.send(TaskEvent::Updated(task.info()));
                 count += 1;
             }
@@ -693,9 +752,13 @@ impl TaskManager {
             return;
         }
         let info = task.info();
+        // An attached result returns through its tool call and closes the span now.
+        let delivery = std::mem::replace(&mut task.delivery, Span::none());
         let _ = self.events.send(TaskEvent::Updated(info.clone()));
         if info.detached {
-            let _ = self.events.send(TaskEvent::Finished(info, result.clone()));
+            let _ = self
+                .events
+                .send(TaskEvent::Finished(info, result.clone(), delivery));
         }
     }
 
@@ -710,6 +773,7 @@ impl TaskManager {
                 let _ = self.events.send(TaskEvent::Finished(
                     info,
                     ToolOutput::error("task cancelled"),
+                    std::mem::replace(&mut task.delivery, Span::none()),
                 ));
             }
         }
@@ -719,6 +783,7 @@ impl TaskManager {
 impl Task {
     fn new(
         id: String,
+        call_id: Option<String>,
         tool_name: String,
         display: Option<String>,
         behavior: TaskBehavior,
@@ -726,6 +791,7 @@ impl Task {
     ) -> Self {
         Self {
             id,
+            call_id,
             tool_name,
             display,
             started_at: SystemTime::now(),
@@ -737,6 +803,7 @@ impl Task {
                 resolvers: Vec::new(),
                 cancel_waiters: Vec::new(),
             },
+            delivery: Span::none(),
         }
     }
 
@@ -755,6 +822,7 @@ impl Task {
         };
         TaskInfo {
             id: self.id.clone(),
+            call_id: self.call_id.clone(),
             tool_name: self.tool_name.clone(),
             display: self.display.clone(),
             status,

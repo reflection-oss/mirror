@@ -171,7 +171,7 @@ async fn set_up_then_check_out(
         &["checkout", "--quiet", "--detach", default_commit],
     )
     .await?;
-    fs::write(checkout.join(SETUP_PENDING), b"")?;
+    fs::write(checkout.join(SETUP_PENDING_MARKER), b"")?;
     fs::write(
         checkout.join(".git/mirror-repository"),
         requested.encode_to_vec(),
@@ -188,7 +188,7 @@ async fn set_up_then_check_out(
     )
     .await?;
     validate_directory(destination, &requested.directory)?;
-    fs::remove_file(destination.join(SETUP_PENDING))?;
+    fs::remove_file(destination.join(SETUP_PENDING_MARKER))?;
     Ok(CheckoutStages {
         checkout_ms: default_checkout_ms + elapsed_ms(checking_out),
         publish_ms,
@@ -197,10 +197,10 @@ async fn set_up_then_check_out(
     })
 }
 
-const SETUP_PENDING: &str = ".git/mirror-setup-pending";
+pub const SETUP_PENDING_MARKER: &str = ".git/mirror-setup-pending";
 
 fn discard_unfinished_setup(destination: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(destination.join(SETUP_PENDING)).is_ok() {
+    if fs::symlink_metadata(destination.join(SETUP_PENDING_MARKER)).is_ok() {
         fs::remove_dir_all(destination)?;
     }
     Ok(())

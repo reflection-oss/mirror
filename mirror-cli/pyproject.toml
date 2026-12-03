@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mirror"
-version = "0.1.3"
+version = "0.1.4"
 description = "A terminal coding agent from Reflection AI."
 readme = "README.md"
 license = "Apache-2.0"

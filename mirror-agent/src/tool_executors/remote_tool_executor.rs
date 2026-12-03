@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use super::tool_batch::{run_batch, BatchCall};
 use crate::tool_executors::{ToolExecutor, ToolExecutorError};
-use crate::tools::captured_stream::CapturedStream;
-use crate::tools::stream_capture::StreamCapture;
+use crate::tools::capture::captured_stream::CapturedStream;
+use crate::tools::capture::stream_capture::StreamCapture;
 use crate::tools::{
     append_duration, format_spill, format_unspilled, needs_spill, sandbox_error_needles,
     spill_error, spill_path, validate_timeout, BashArgs, BashOutput, COMMAND_ENVIRONMENT,

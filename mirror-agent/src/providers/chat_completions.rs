@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::providers::Completion;
+use crate::providers::CompletionPurpose;
 use crate::providers::CompletionRequest;
 use async_stream::try_stream;
 use eventsource_stream::Eventsource;
@@ -23,6 +24,7 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::Map;
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::apply_extra_body;
 use super::response_stream_error;
@@ -52,6 +54,10 @@ enum ChatDialect {
 }
 
 pub(super) trait ChatWireExtension: std::fmt::Debug + Sync {
+    fn shape_request(&self, body: &mut Map<String, Value>);
+
+    fn marks_reasoning(&self, extra_content: &Value) -> bool;
+
     fn replay_assistant(&self, message: &AssistantMessage, wire: &mut Map<String, Value>);
 
     fn replay_tool_call(&self, call: &ToolCall, wire: &mut Map<String, Value>);
@@ -188,6 +194,9 @@ impl ChatCompletions {
             body.insert("usage".to_string(), json!({"include": true}));
         }
         apply_extra_body(&mut body, request.inference.as_ref())?;
+        if let Some(extension) = self.extension {
+            extension.shape_request(&mut body);
+        }
         Ok(Value::Object(body))
     }
 
@@ -252,6 +261,7 @@ impl ChatCompletions {
         );
         let model = self.config.model.clone();
         let api_key = self.config.api_key.clone();
+        let metadata = request.metadata.clone();
         let body = self.request_body(request);
         try_stream! {
             let mut body = body?;
@@ -272,6 +282,17 @@ impl ChatCompletions {
                     .json(&body);
                 if !api_key.is_empty() {
                     http_request = http_request.bearer_auth(&api_key);
+                }
+                if let Some(metadata) = &metadata {
+                    http_request = http_request
+                        .header("x-mirror-session-id", &metadata.session_id)
+                        .header("x-mirror-request-id", metadata.request_id.to_string())
+                        .header("x-mirror-attempt-id", Uuid::new_v4().to_string())
+                        .header("x-mirror-purpose", match metadata.purpose {
+                            CompletionPurpose::Executor => "executor",
+                            CompletionPurpose::Prewarm => "prewarm",
+                            CompletionPurpose::Compaction => "compaction",
+                        });
                 }
                 let response = http_request.send()
                     .await
@@ -519,17 +540,26 @@ impl CompletionState {
         };
         self.finish_reason = choice.finish_reason.or(self.finish_reason.take());
         let delta = choice.delta;
+        let is_thought = self
+            .extension
+            .zip(delta.extra_content.as_ref())
+            .is_some_and(|(extension, extra_content)| extension.marks_reasoning(extra_content));
         merge_extra_content(
             self.extension,
             &mut self.provider_fields,
             delta.extra_content,
         )?;
-        let reasoning = delta.reasoning_content.or(delta.reasoning);
+        let (thought, content) = if is_thought {
+            (delta.content, None)
+        } else {
+            (None, delta.content)
+        };
+        let reasoning = delta.reasoning_content.or(delta.reasoning).or(thought);
         if let Some(reasoning) = reasoning.filter(|value| !value.is_empty()) {
             self.reasoning.push_str(&reasoning);
             events.push(StreamEvent::Reasoning(StreamReasoning { reasoning }));
         }
-        if let Some(content) = delta.content.filter(|value| !value.is_empty()) {
+        if let Some(content) = content.filter(|value| !value.is_empty()) {
             self.content.push_str(&content);
             events.push(StreamEvent::Content(StreamContent { content }));
         }
@@ -616,6 +646,7 @@ impl CompletionState {
                         arguments: call.arguments,
                     }),
                     provider_fields: provider_fields_struct(call.provider_fields)?,
+                    ..ToolCall::default()
                 })
             })
             .collect::<Result<Vec<_>, LlmError>>()?;
@@ -1023,6 +1054,7 @@ mod tests {
 
     fn effort_request(effort: &str, extra_body: Option<&str>) -> CompletionRequest {
         CompletionRequest {
+            metadata: None,
             messages: vec![chat_record::Message::User(UserMessage {
                 parts: Vec::new(),
                 documents: Vec::new(),
@@ -1055,6 +1087,7 @@ mod tests {
                         arguments: String::new(),
                     }),
                     provider_fields: None,
+                    parent_tool_call_id: None,
                 }],
                 ..Default::default()
             }));
@@ -1161,6 +1194,7 @@ mod tests {
     #[test]
     fn request_body_sends_tool_results_without_tool_name() {
         let request = CompletionRequest {
+            metadata: None,
             messages: vec![
                 chat_record::Message::User(UserMessage {
                     parts: Vec::new(),
@@ -1199,6 +1233,7 @@ mod tests {
     #[test]
     fn request_body_sends_an_image_between_its_name_tags_before_the_text() {
         let request = CompletionRequest {
+            metadata: None,
             messages: vec![chat_record::Message::User(UserMessage {
                 parts: Vec::new(),
                 documents: Vec::new(),
@@ -1235,6 +1270,7 @@ mod tests {
     #[test]
     fn request_body_uses_chat_completions_shapes() {
         let request = CompletionRequest {
+            metadata: None,
             messages: vec![
                 chat_record::Message::System(SystemMessage {
                     content: "be helpful".to_string(),
@@ -1294,6 +1330,7 @@ mod tests {
     fn request_body_uses_per_request_sampling_and_does_not_retain_it() {
         let provider = provider();
         let request = CompletionRequest {
+            metadata: None,
             messages: vec![],
             tools: vec![],
             max_tokens: None,
@@ -1311,6 +1348,7 @@ mod tests {
 
         let body = provider
             .request_body(CompletionRequest {
+                metadata: None,
                 messages: vec![],
                 tools: vec![],
                 max_tokens: None,
@@ -1326,6 +1364,7 @@ mod tests {
     async fn stream_rejects_invalid_sampling_before_sending_a_request() {
         let provider = provider();
         let stream = provider.stream(CompletionRequest {
+            metadata: None,
             messages: vec![],
             tools: vec![],
             max_tokens: None,
@@ -1342,6 +1381,7 @@ mod tests {
     #[test]
     fn openrouter_request_enables_prompt_caching_and_usage() {
         let request = CompletionRequest {
+            metadata: None,
             messages: vec![chat_record::Message::User(UserMessage {
                 parts: Vec::new(),
                 documents: Vec::new(),
@@ -1410,6 +1450,7 @@ mod tests {
         });
         let provider = provider_with_base_url(&format!("http://{address}"));
         let stream = provider.stream(CompletionRequest {
+            metadata: None,
             messages: vec![],
             tools: vec![],
             max_tokens: None,
@@ -1455,6 +1496,7 @@ mod tests {
         });
         let provider = provider_with_base_url(&format!("http://{address}"));
         let stream = provider.stream(CompletionRequest {
+            metadata: None,
             messages: vec![],
             tools: vec![],
             max_tokens: None,

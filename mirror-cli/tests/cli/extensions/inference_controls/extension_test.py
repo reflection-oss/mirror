@@ -343,9 +343,10 @@ def test_gemini_picker_does_not_restrict_reasoning_effort() -> None:
   assert action.selector.load is None
   assert tuple(choice.value for choice in action.selector.choices) == (
     'gemini-4-argon',
+    'gemini-4-neon',
   )
-  assert action.selector.on_select('gemini-4-argon') == actions.ModelResolved(
-    models.ModelOption('gemini-4-argon', 'gemini-4-argon', api='gemini')
+  assert action.selector.on_select('gemini-4-neon') == actions.ModelResolved(
+    models.ModelOption('gemini-4-neon', 'gemini-4-neon', api='gemini')
   )
   context = commands.CommandContext(
     'gemini-4-argon', 'medium', 'conversation', False, '/workspace'
@@ -382,15 +383,15 @@ def test_llama_cpp_effort_applies_a_typed_setting() -> None:
   assert isinstance(mistyped, actions.ShowText)
 
 
-def test_codex_offers_a_curated_static_list() -> None:
+def test_codex_loads_account_models() -> None:
   action = commands.dispatch(
     '/model openai-codex-responses', _command_context(), _commands(_state())
   )
 
   assert isinstance(action, actions.OpenSelector)
   assert action.selector.id == 'codex-models'
-  assert action.selector.load is None
-  assert action.selector.choices[0].value == 'gpt-6-astra'
+  assert action.selector.load is inference_choices.fetch_codex_models
+  assert action.selector.choices == ()
 
 
 def test_anthropic_catalog_parses_display_names() -> None:

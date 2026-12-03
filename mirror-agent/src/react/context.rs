@@ -1,5 +1,3 @@
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::Inbox;
@@ -11,16 +9,17 @@ use mirror_protocol::AgentMessage;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
+use super::Admit;
 use super::ContextHooks;
+use super::InputGrant;
 use super::TurnEnd;
+use crate::tools::AnyTool;
 use crate::AgentEvent;
 use crate::ExecutionContext;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ReactContextError {
-    #[error("context closed")]
-    Closed,
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error("saved conversation history is invalid: {0}")]
@@ -33,37 +32,19 @@ pub struct ReactContext {
     store: Box<dyn Store>,
     append_failed: bool,
     events: mpsc::UnboundedSender<AgentEvent>,
-    pending: mpsc::UnboundedReceiver<AgentMessage>,
-    pending_sender: ReactContextInput,
+    /// Where a turn asks the conversation's owner for queued inputs, and
+    /// where the owner's answers arrive.
+    inputs: Option<(
+        mpsc::UnboundedSender<Admit>,
+        mpsc::UnboundedReceiver<InputGrant>,
+    )>,
+    /// Inputs the owner handed over that are not committed yet.
+    uncommitted: Vec<AgentMessage>,
+    /// Prompts the hooks raised at a turn's end, for the owner to queue.
+    raised: Vec<AgentMessage>,
     inbox: Option<Arc<dyn Inbox>>,
     execution: ExecutionContext,
     hooks: Vec<Box<dyn ContextHooks>>,
-}
-
-#[derive(Clone)]
-pub struct ReactContextInput {
-    sender: mpsc::UnboundedSender<AgentMessage>,
-    doorbell: Arc<AtomicBool>,
-}
-
-impl ReactContextInput {
-    pub fn push(&self, message: AgentMessage) -> Result<(), ReactContextError> {
-        self.sender
-            .send(message)
-            .map_err(|_| ReactContextError::Closed)
-    }
-
-    pub fn ring(&self) {
-        self.doorbell.store(true, Ordering::Release);
-    }
-
-    fn answer(&self) -> bool {
-        self.doorbell.swap(false, Ordering::AcqRel)
-    }
-
-    fn rung(&self) -> bool {
-        self.doorbell.load(Ordering::Acquire)
-    }
 }
 
 impl ReactContext {
@@ -74,7 +55,6 @@ impl ReactContext {
         execution: ExecutionContext,
     ) -> (Self, mpsc::UnboundedReceiver<AgentEvent>) {
         let (events, event_receiver) = mpsc::unbounded_channel();
-        let (pending_sender, pending) = mpsc::unbounded_channel();
         let inbox = store.inbox();
         (
             Self {
@@ -83,11 +63,9 @@ impl ReactContext {
                 store,
                 append_failed: false,
                 events,
-                pending,
-                pending_sender: ReactContextInput {
-                    sender: pending_sender,
-                    doorbell: Arc::new(AtomicBool::new(false)),
-                },
+                inputs: None,
+                uncommitted: Vec::new(),
+                raised: Vec::new(),
                 inbox,
                 execution,
                 hooks: Vec::new(),
@@ -99,6 +77,9 @@ impl ReactContext {
     /// Give the context the hooks that follow what it commits.
     #[must_use]
     pub fn with_hooks(mut self, hooks: Vec<Box<dyn ContextHooks>>) -> Self {
+        for hook in &hooks {
+            hook.hydrate(&self.entries);
+        }
         self.hooks = hooks;
         self
     }
@@ -177,10 +158,6 @@ impl ReactContext {
         &self.execution
     }
 
-    pub fn input(&self) -> ReactContextInput {
-        self.pending_sender.clone()
-    }
-
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -189,33 +166,48 @@ impl ReactContext {
         self.inbox.clone()
     }
 
-    pub(crate) fn has_pending(&self) -> bool {
-        !self.pending.is_empty() || self.pending_sender.rung()
+    /// Ask for queued inputs over `requests`; the answers arrive on `granted`.
+    pub fn set_inputs(
+        &mut self,
+        requests: mpsc::UnboundedSender<Admit>,
+        granted: mpsc::UnboundedReceiver<InputGrant>,
+    ) {
+        self.inputs = Some((requests, granted));
     }
 
-    pub fn flush_pending(&mut self) -> Vec<AgentMessage> {
-        let mut pending = Vec::new();
-        while let Ok(message) = self.pending.try_recv() {
-            pending.push(message);
-        }
-        pending
-    }
-
-    pub async fn take_pending(&mut self) -> Result<Vec<AgentMessage>, ReactContextError> {
-        self.pending_sender.answer();
-        let inputs = match &self.inbox {
-            Some(inbox) => match inbox.take(&self.session_id).await {
-                Ok(inputs) => inputs,
-                Err(error) => {
-                    self.pending_sender.ring();
-                    return Err(error.into());
-                }
-            },
-            None => Vec::new(),
+    /// The queued inputs a turn may take now. A context nobody admits inputs
+    /// to has none.
+    pub async fn take_inputs(
+        &mut self,
+        admit: Admit,
+    ) -> Result<Vec<AgentMessage>, ReactContextError> {
+        let Some((requests, granted)) = &mut self.inputs else {
+            return Ok(Vec::new());
         };
-        let mut pending = self.flush_pending();
-        pending.extend(inputs);
-        Ok(pending)
+        if requests.send(admit).is_err() {
+            return Ok(Vec::new());
+        }
+        let taken = granted.recv().await.transpose()?.unwrap_or_default();
+        self.uncommitted.clone_from(&taken);
+        Ok(taken)
+    }
+
+    /// The prompts the hooks raised at a turn's end, for the owner to queue
+    /// behind what already waits.
+    pub fn take_raised(&mut self) -> Vec<AgentMessage> {
+        std::mem::take(&mut self.raised)
+    }
+
+    /// Give back the inputs handed over that no turn committed, including
+    /// any a dropped turn never received.
+    pub fn take_uncommitted(&mut self) -> Vec<AgentMessage> {
+        let mut uncommitted = std::mem::take(&mut self.uncommitted);
+        if let Some((_, granted)) = &mut self.inputs {
+            while let Ok(grant) = granted.try_recv() {
+                uncommitted.extend(grant.unwrap_or_default());
+            }
+        }
+        uncommitted
     }
 
     /// Commit `event`'s entries, then whatever the hooks add after them,
@@ -249,14 +241,26 @@ impl ReactContext {
         Ok(())
     }
 
-    /// Run every hook's `on_turn_end`: the turn finished cleanly.
-    ///
-    /// Takes `&mut self` so the future is `Send`: the store is `Send` but not
-    /// `Sync`, so a shared borrow of the context could not cross threads.
-    pub async fn run_turn_end_hooks(&mut self, turn: TurnEnd<'_>) {
+    pub(crate) async fn on_turn_end(
+        &mut self,
+        tools: &[Arc<dyn AnyTool>],
+    ) -> Result<(), ReactContextError> {
+        let turn = TurnEnd {
+            execution: &self.execution,
+            tools,
+        };
+        let mut entries = Vec::new();
         for hook in &self.hooks {
-            hook.on_turn_end(&self.entries, turn).await;
+            entries.extend(hook.on_turn_end(&self.entries, turn).await);
         }
+        let (records, prompts): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|entry| entry.to_llm_messages().is_empty());
+        if !records.is_empty() {
+            self.push(AgentEvent::Entries(records)).await?;
+        }
+        self.raised.extend(prompts);
+        Ok(())
     }
 
     /// Publish a live view without appending or rewriting durable history.
@@ -281,6 +285,18 @@ impl ReactContext {
             .and_then(|entry| entry.turn_id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         for entry in entries.iter_mut() {
+            if matches!(entry.payload.as_ref(), Some(mirror_protocol::agent_message::Payload::ContextWindow(window)) if window.compaction.is_some())
+            {
+                // Hosted recovery loads only the latest context window. Its checkpoint
+                // carries the input links even if the summarizer dropped the messages.
+                let origins = crate::turn_trace::active_turn_origins(&self.entries);
+                if !origins.is_empty() {
+                    entry
+                        .metadata
+                        .get_or_insert_with(Default::default)
+                        .input_trace_parents = origins;
+                }
+            }
             turn_id = entry.turn_id.get_or_insert(turn_id).clone();
         }
         if let Err(error) = self
@@ -292,6 +308,8 @@ impl ReactContext {
             return Err(error.into());
         }
         self.entries.extend_from_slice(entries);
+        self.uncommitted
+            .retain(|input| !entries.iter().any(|entry| entry.id == input.id));
         Ok(())
     }
 }
@@ -315,8 +333,13 @@ async fn follow(
         .collect::<Vec<_>>();
     let mut followed = Vec::new();
     for hook in hooks {
+        let input = if hook.extension().is_some() {
+            committed
+        } else {
+            &input
+        };
         if !input.is_empty() {
-            followed.extend(hook.on_input(history, &input).await);
+            followed.extend(hook.on_input(history, input).await);
         }
         if !replies.is_empty() {
             followed.extend(hook.on_tool_replies(history, &replies).await);

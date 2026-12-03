@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
+import hashlib
 import pathlib
-from collections.abc import AsyncIterator
+import subprocess
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import override
 from unittest import mock
 
@@ -54,6 +57,11 @@ async def analytics(
     monkeypatch.setattr(statsig_client, 'get', lambda: analytics)
     await analytics.enable()
     yield analytics
+
+
+@pytest.fixture(autouse=True)
+def enable_extensions(monkeypatch: pytest.MonkeyPatch) -> None:
+  monkeypatch.setenv('MIRROR_EXTENSIONS_ENABLED', 'true')
 
 
 @pytest.fixture
@@ -119,6 +127,251 @@ def context(tmp_path: pathlib.Path) -> extension.Context:
       'Unexpected agent creation'
     ),
   )
+
+
+def _git(directory: pathlib.Path, *arguments: str) -> None:
+  subprocess.run(
+    ('git', '-C', str(directory), *arguments),
+    check=True,
+    capture_output=True,
+  )
+
+
+def _git_repository(directory: pathlib.Path) -> None:
+  directory.mkdir()
+  _git(directory, 'init')
+  _git(directory, 'config', 'user.name', 'Test')
+  _git(directory, 'config', 'user.email', 'test@example.com')
+  _git(directory, 'commit', '--allow-empty', '-m', 'initial')
+
+
+@pytest.fixture
+def checkouts(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+  original, checkout = tmp_path / 'original', tmp_path / 'checkout'
+  _git_repository(original)
+  _git(original, 'worktree', 'add', str(checkout), '-b', 'feature')
+  return original, checkout
+
+
+@contextlib.asynccontextmanager
+async def _consent_manager(
+  cwd: pathlib.Path, settings: config.Config
+) -> AsyncGenerator[user_extensions.UserExtensions]:
+  registry = extension.ExtensionRegistry()
+  try:
+    yield user_extensions.UserExtensions(
+      registry,
+      settings.path.parent / 'extensions',
+      cwd=cwd,
+      settings=settings,
+      packaged=settings.path.parent / 'packaged',
+    )
+  finally:
+    await registry.close()
+
+
+def _extension(directory: pathlib.Path, source: str = _SOURCE) -> pathlib.Path:
+  extension_directory = directory / '.mirror' / 'extensions' / 'clock'
+  extension_directory.mkdir(parents=True)
+  (extension_directory / 'extension.py').write_text(source)
+  return extension_directory
+
+
+@pytest.mark.asyncio
+async def test_start_shared_consent_survives_source_disablement_and_new_revision(
+  checkouts: tuple[pathlib.Path, pathlib.Path],
+  settings: config.Config,
+) -> None:
+  original, checkout = checkouts
+  first = _extension(original)
+  _extension(checkout)
+  async with _consent_manager(original, settings) as source:
+    await source.start(trust_extensions=True)
+    async with _consent_manager(checkout, settings) as destination:
+      await destination.start()
+      assert destination.registry.extension_ids() == ('clock',)
+      await source.set_enabled(first, False)
+      await destination.apply_settings()
+      assert destination.registry.extension_ids() == ('clock',)
+      (first / 'extension.py').write_text(_SOURCE + '\n# new revision\n')
+      await source.set_enabled(first, True)
+      await destination.apply_settings()
+      assert destination.registry.extension_ids() == ('clock',)
+  async with _consent_manager(checkout, settings) as restarted:
+    await restarted.start()
+    assert restarted.registry.extension_ids() == ('clock',)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  ('source', 'overrides'),
+  [
+    (_SOURCE + '\n# changed\n', {}),
+    (_SOURCE, {'config': {'access': 'expanded'}}),
+    (_SOURCE, {'enabled': False}),
+    (_SOURCE, {'enabled': 'hidden'}),
+  ],
+)
+async def test_start_does_not_share_changed_or_disabled_worktree_extension(
+  checkouts: tuple[pathlib.Path, pathlib.Path],
+  settings: config.Config,
+  source: str,
+  overrides: config.JsonObject,
+) -> None:
+  original, checkout = checkouts
+  _extension(original)
+  second = _extension(checkout, source)
+  settings.update(
+    lambda values: values.update({
+      'extensions': {str(second / 'extension.py'): overrides}
+    })
+  )
+  async with _consent_manager(original, settings) as manager:
+    await manager.start(trust_extensions=True)
+  async with _consent_manager(checkout, settings) as manager:
+    await manager.start()
+    assert manager.registry.extension_ids() == ()
+
+
+@pytest.fixture(params=['forged', 'unrelated'])
+def unregistered_checkout(
+  checkouts: tuple[pathlib.Path, pathlib.Path],
+  tmp_path: pathlib.Path,
+  request: pytest.FixtureRequest,
+) -> pathlib.Path:
+  _, checkout = checkouts
+  candidate = tmp_path / 'candidate'
+  if request.param == 'unrelated':
+    _git_repository(candidate)
+  else:
+    candidate.mkdir()
+    (candidate / '.git').write_text((checkout / '.git').read_text())
+  return candidate
+
+
+@pytest.mark.asyncio
+async def test_start_unregistered_checkout_requires_consent(
+  checkouts: tuple[pathlib.Path, pathlib.Path],
+  settings: config.Config,
+  unregistered_checkout: pathlib.Path,
+) -> None:
+  original, _ = checkouts
+  _extension(original)
+  _extension(unregistered_checkout)
+  async with _consent_manager(original, settings) as manager:
+    await manager.start(trust_extensions=True)
+  async with _consent_manager(unregistered_checkout, settings) as manager:
+    await manager.start()
+    assert manager.registry.extension_ids() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  ('source', 'loaded'), [(_SOURCE, True), (_SOURCE + '\n# edited\n', False)]
+)
+async def test_start_migrates_only_unchanged_legacy_consent(
+  tmp_path: pathlib.Path,
+  settings: config.Config,
+  source: str,
+  loaded: bool,
+) -> None:
+  directory = _extension(tmp_path)
+  entrypoint = directory / 'extension.py'
+  # Fixture for the pre-v2 digest: absolute source, settings, then file paths/content.
+  digest = hashlib.sha256(str(directory).encode() + b'\0' + b'{}')
+  digest.update(b'extension.py\0' + str(entrypoint).encode() + b'\0')
+  digest.update(hashlib.sha256(_SOURCE.encode()).digest())
+  settings.update(
+    lambda values: values.update({
+      'extensions': {
+        str(entrypoint): {
+          'enabled': True,
+          'consent_revision': digest.hexdigest(),
+        }
+      }
+    })
+  )
+  entrypoint.write_text(source)
+  async with _consent_manager(tmp_path, settings) as manager:
+    await manager.start()
+    assert bool(manager.registry.extension_ids()) is loaded
+  assert bool(config.extension_approvals(settings.read())) is loaded
+
+
+@pytest.fixture
+def github_source(
+  tmp_path: pathlib.Path,
+  settings: config.Config,
+  monkeypatch: pytest.MonkeyPatch,
+) -> pathlib.Path:
+  remote = tmp_path / 'remote'
+  _git_repository(remote)
+  (remote / 'extension.py').write_text(_SOURCE)
+  _git(remote, 'add', 'extension.py')
+  _git(remote, 'commit', '-m', 'extension')
+  home = tmp_path / 'home'
+  home.mkdir()
+  _git(
+    home,
+    'config',
+    '--file',
+    str(home / '.gitconfig'),
+    f'url.{remote.as_uri()}.insteadOf',
+    'https://github.com/test/clock.git',
+  )
+  monkeypatch.setenv('HOME', str(home))
+  monkeypatch.setenv('XDG_CONFIG_HOME', str(home))
+  url = 'https://github.com/test/clock'
+  settings.update(lambda values: values.update({'extensions': {url: {}}}))
+  return remote
+
+
+@pytest.mark.asyncio
+async def test_update_github_source_retains_consent_after_activation(
+  tmp_path: pathlib.Path,
+  settings: config.Config,
+  context: extension.Context,
+  github_source: pathlib.Path,
+) -> None:
+  async with _consent_manager(tmp_path, settings) as manager:
+    await manager.start(trust_extensions=True)
+    previous = manager.registry.source_directory('clock')
+    (github_source / 'extension.py').write_text(_SOURCE + '\n# updated\n')
+    _git(github_source, 'commit', '-am', 'update')
+    await manager.change(context, actions.UpdateExtensions('clock'))
+    assert manager.registry.source_directory('clock') != previous
+    await manager.apply_settings()
+    assert manager.registry.extension_ids() == ('clock',)
+  async with _consent_manager(tmp_path, settings) as restarted:
+    await restarted.start()
+    assert restarted.registry.extension_ids() == ('clock',)
+
+
+@pytest.mark.asyncio
+async def test_update_unapproved_github_source_accepts_first_consent(
+  tmp_path: pathlib.Path,
+  settings: config.Config,
+  context: extension.Context,
+  github_source: pathlib.Path,
+) -> None:
+  dispatched: list[actions.Action] = []
+  context = dataclasses.replace(context, dispatch=dispatched.append)
+  async with _consent_manager(tmp_path, settings) as manager:
+    await manager.start()
+    (github_source / 'extension.py').write_text(_SOURCE + '\n# updated\n')
+    _git(github_source, 'commit', '-am', 'update')
+    await manager.change(context, actions.UpdateExtensions('clock'))
+    await manager.on_foreground(context)
+    prompt = dispatched[-1]
+    assert isinstance(prompt, actions.OpenSelector)
+    request = prompt.selector.on_select('approve-all')
+    assert isinstance(request, actions.ExtensionConsentBatch)
+    await manager.change(context, request)
+    await manager.apply_settings()
+    assert manager.registry.extension_ids() == ('clock',)
+    updated = manager.registry.source_directory('clock')
+    assert updated is not None
+    assert (updated / 'extension.py').read_text() == _SOURCE + '\n# updated\n'
 
 
 def _counts(

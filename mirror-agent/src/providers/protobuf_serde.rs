@@ -1,7 +1,6 @@
 //! Serde adapters that preserve nested protocol values in protobuf wire form.
 
 use mirror_protocol::chat_record;
-use mirror_protocol::AssistantMessage;
 use mirror_protocol::ChatRecord;
 use mirror_protocol::InferenceConfig;
 use mirror_protocol::Usage;
@@ -53,22 +52,22 @@ pub(crate) mod chat_messages {
     }
 }
 
-pub(crate) mod assistant_message {
+pub(crate) mod wire {
     use super::*;
 
-    pub(crate) fn serialize<S>(message: &AssistantMessage, serializer: S) -> Result<S::Ok, S::Error>
+    pub(crate) fn serialize<S, M: Message>(message: &M, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
         message.encode_to_vec().serialize(serializer)
     }
 
-    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<AssistantMessage, D::Error>
+    pub(crate) fn deserialize<'de, D, M: Message + Default>(deserializer: D) -> Result<M, D::Error>
     where
         D: Deserializer<'de>,
     {
         let encoded = Vec::<u8>::deserialize(deserializer)?;
-        AssistantMessage::decode(encoded.as_slice()).map_err(D::Error::custom)
+        M::decode(encoded.as_slice()).map_err(D::Error::custom)
     }
 }
 

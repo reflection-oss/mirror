@@ -12,6 +12,42 @@ const OPEN: &str = "<quoted_selection>";
 const CLOSE: &str = "</quoted_selection>";
 const TAG_NAME: &str = "quoted_selection>";
 
+impl From<crate::mirror::FrozenUserInput> for UserMessage {
+    fn from(input: crate::mirror::FrozenUserInput) -> Self {
+        use crate::mirror::frozen_user_input::part::Part as FrozenPart;
+        Self {
+            content: input.content,
+            parts: input
+                .parts
+                .into_iter()
+                .map(|part| UserMessagePart {
+                    part: part.part.map(|part| match part {
+                        FrozenPart::Text(text) => Part::Text(text),
+                        FrozenPart::QuotedSelection(text) => Part::QuotedSelection(text),
+                    }),
+                })
+                .collect(),
+            images: input
+                .images
+                .into_iter()
+                .map(|image| crate::ImageContent {
+                    name: image.name,
+                    data: image.data,
+                })
+                .collect(),
+            documents: input
+                .documents
+                .into_iter()
+                .map(|document| crate::TextDocument {
+                    name: document.name,
+                    content: document.content,
+                })
+                .collect(),
+            checkpoint: None,
+        }
+    }
+}
+
 impl UserMessage {
     /// Render `content` from `parts`, leaving plain-text messages unchanged.
     pub fn render_parts(&mut self) {

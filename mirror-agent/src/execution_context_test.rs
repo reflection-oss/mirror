@@ -37,7 +37,7 @@ fn execution_context_carries_inference_config() {
 #[test]
 fn automatic_approval_allows_workspace_writes() {
     let context = ExecutionContext::new(
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         None,
         crate::TaskManagerHandle::default(),
         None,
@@ -53,9 +53,9 @@ fn input_updates_live_approval_mode() {
     let context = ExecutionContext::default();
     let input = context.input();
 
-    input.set_approval_mode(AgentApprovalMode::Auto);
+    input.set_approval_mode(AgentApprovalMode::Bypass);
 
-    assert_eq!(context.approval_mode(), AgentApprovalMode::Auto);
+    assert_eq!(context.approval_mode(), AgentApprovalMode::Bypass);
     assert!(context.tool_permissions().allow_outside_workspace());
 }
 
@@ -73,8 +73,8 @@ fn inherited_approvals_follow_live_parent_permissions() {
 
     assert_eq!(child.approval_mode(), AgentApprovalMode::Hitl);
     assert!(!child.tool_permissions().allow_outside_workspace());
-    parent.input().set_approval_mode(AgentApprovalMode::Auto);
-    assert_eq!(child.approval_mode(), AgentApprovalMode::Auto);
+    parent.input().set_approval_mode(AgentApprovalMode::Bypass);
+    assert_eq!(child.approval_mode(), AgentApprovalMode::Bypass);
     assert!(child.tool_permissions().allow_outside_workspace());
     parent.input().set_approval_mode(AgentApprovalMode::Hitl);
     assert!(!child.tool_permissions().allow_outside_workspace());
@@ -83,7 +83,7 @@ fn inherited_approvals_follow_live_parent_permissions() {
 #[tokio::test]
 async fn an_always_asking_call_without_an_approval_hook_is_not_approved_in_auto_mode() {
     let context = ExecutionContext::new(
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         None,
         crate::TaskManagerHandle::default(),
         None,

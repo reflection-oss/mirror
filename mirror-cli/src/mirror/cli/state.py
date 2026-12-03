@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Sequence
+from typing import Literal
 
 from mirror import skills, workspace
 from mirror.cli import (
@@ -71,6 +72,7 @@ class TurnState:
   input_order: tuple[str, ...] = ()
   interrupt_id: str | None = None
   agent_turn: bool = False
+  outcome: Literal['completed', 'failed', 'interrupted'] | None = None
   compaction_started: float | None = None
   output_tokens: int = 0
 
@@ -96,6 +98,7 @@ class LifecycleState:
   failure: str | None = None
   disconnect_reason: str | None = None
   synchronizing: bool = False
+  suggest_daemon_restart: bool = False
   started: bool = False
   quitting: bool = False
 
@@ -111,6 +114,7 @@ class SessionState:
   has_user_message: bool = False
   replaying: bool = True
   restore_pending: bool = False
+  goal_status_requested: bool = False
   rerendering: bool = False
   history_width: int | None = None
   resize_generation: int = 0

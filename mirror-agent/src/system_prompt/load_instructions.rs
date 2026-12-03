@@ -117,6 +117,7 @@ fn load_repository_context(
 pub(super) struct ContextFiles {
     root: Option<PathBuf>,
     bounded: bool,
+    skip_external_skills: bool,
     count: usize,
     bytes: usize,
 }
@@ -133,6 +134,13 @@ impl ContextFiles {
         Self {
             root: Some(root),
             ..Self::default()
+        }
+    }
+
+    pub(super) fn personal_skills(root: PathBuf) -> Self {
+        Self {
+            skip_external_skills: true,
+            ..Self::rooted(root)
         }
     }
 
@@ -161,6 +169,10 @@ impl ContextFiles {
             .as_ref()
             .is_some_and(|root| !resolved.starts_with(root))
         {
+            if self.skip_external_skills {
+                tracing::warn!("Skipping a SKILL.md linked outside the personal skills directory");
+                return Ok(None);
+            }
             return Err(io::Error::other("instruction source escapes repository"));
         }
         if !fs::metadata(&resolved)?.is_file() {

@@ -138,6 +138,25 @@ def extension_choices(settings: object) -> dict[str, bool]:
   return choices
 
 
+def extension_approvals(settings: Mapping[str, object]) -> list[str]:
+  """Read shared revision approvals independently of local enablement."""
+  values = settings.get('extension_approvals', [])
+  if not isinstance(values, list):
+    raise ValueError('extension_approvals must be a JSON array')
+  return [
+    value for value in cast(list[object], values) if isinstance(value, str)
+  ]
+
+
+def _record_extension_approval(
+  settings: dict[str, object], revision: str
+) -> None:
+  approvals = extension_approvals(settings)
+  if revision not in approvals:
+    approvals.append(revision)
+  settings['extension_approvals'] = approvals
+
+
 class Config:
   """Read settings on demand so running CLIs share extension choices."""
 
@@ -207,8 +226,26 @@ class Config:
       value = {**value, 'enabled': enabled}
       if consent_revision is not None:
         value['consent_revision'] = consent_revision
+        if enabled:
+          _record_extension_approval(settings, consent_revision)
       extensions[key] = value
       settings['extensions'] = extensions
+
+    self.update(change)
+
+  def migrate_extension_approval(
+    self, key: str, previous: str, revision: str
+  ) -> None:
+    """Upgrade validated source-local consent unless another CLI changed it."""
+
+    def change(settings: dict[str, object]) -> None:
+      entry = extension_overrides(settings.get('extensions'), key)
+      if (
+        entry.get('enabled') is True
+        and entry.get('consent_revision') == previous
+      ):
+        entry['consent_revision'] = revision
+        _record_extension_approval(settings, revision)
 
     self.update(change)
 

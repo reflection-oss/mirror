@@ -221,7 +221,7 @@ class CreateRemoteAgent:
 
   title: str | None
   workspace: mirror_pb2.Workspace | None = None
-  escalated: bool = False
+  act_for_me: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -313,6 +313,14 @@ class RunFrontendCommand:
 
 
 @dataclasses.dataclass(frozen=True)
+class ResolveSlashSubmission:
+  """Classify the draft against the active command catalog and workspace."""
+
+  composer: actions.ComposerState
+  request: actions.SubmitRequested
+
+
+@dataclasses.dataclass(frozen=True)
 class RunSlashCommand:
   """Parse and run one slash command."""
 
@@ -331,6 +339,7 @@ class SendQueuedInstruction:
   """Send an instruction while a turn is already active."""
 
   instruction: str
+  follow_up: bool = dataclasses.field(default=False, kw_only=True)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -373,6 +382,11 @@ class CancelTask:
   """Ask the worker to cancel one task."""
 
   task_id: str
+
+
+@dataclasses.dataclass(frozen=True)
+class GoalCommand:
+  arguments: str
 
 
 @dataclasses.dataclass(frozen=True)
@@ -439,6 +453,7 @@ class SwitchRemoteModel:
 
   model_id: str
   api: str
+  base_url: str = ''
 
 
 @dataclasses.dataclass(frozen=True)
@@ -577,6 +592,7 @@ type CoreEffect = (
   | DetachTools
   | SetWorkerApprovalMode
   | SendApprovalDecision
+  | ResolveSlashSubmission
   | RunSlashCommand
   | RunFrontendCommand
   | RunShellCommand
@@ -589,6 +605,7 @@ type CoreEffect = (
   | InspectTask
   | CloseInspection
   | CompactConversation
+  | GoalCommand
   | LoadRewindTurns
   | ResolveModel
   | ReloadResumeChoices

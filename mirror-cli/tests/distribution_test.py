@@ -75,3 +75,20 @@ def test_remote_endpoint_rejects_empty_packaged_server(
   (tmp_path / distribution.REMOTE_ENDPOINT).write_text('{"endpoint": ""}')
   with pytest.raises(ValueError, match='Invalid packaged remote endpoint'):
     distribution.remote_endpoint(tmp_path)
+
+
+def test_feedback_only_uses_the_packaged_destination(
+  tmp_path: pathlib.Path,
+) -> None:
+  assert distribution.harness_feedback(tmp_path) is None
+  manifest = tmp_path / 'harness_feedback.json'
+  manifest.write_text('{"workspace":"example","channelId":"C1234"}')
+  assert distribution.harness_feedback(tmp_path) is None
+  manifest.write_text(
+    '{"workspace":"example","channelId":"C1234","endpoint":"https://mirror.example/api/harness-feedback"}'
+  )
+  assert distribution.harness_feedback(tmp_path) == {
+    'workspace': 'example',
+    'channelId': 'C1234',
+    'endpoint': 'https://mirror.example/api/harness-feedback',
+  }

@@ -1021,8 +1021,8 @@ async def test_remote_setup_stops_when_connections_cannot_be_checked() -> None:
       assert not await host.prepare_remote(actions.CreateRemote('release'))
       assert _texts(dispatched) == [
         actions.ShowText(
-          'Could not check connections on the Mirror server; '
-          'try /remote again.',
+          'Remote session not started: checking required connections failed (UNIMPLEMENTED). '
+          'Check the endpoint and your connection, then run /remote again.',
           style='ui.error',
         )
       ]

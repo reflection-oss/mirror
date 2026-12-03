@@ -31,6 +31,7 @@ pub struct HostTool {
 pub struct HostToolRequest {
     pub name: String,
     pub arguments: String,
+    pub parent_tool_call_id: Option<String>,
     pub timeout: Duration,
     pub response: oneshot::Sender<ToolOutput>,
 }
@@ -92,7 +93,7 @@ impl AnyTool for HostTool {
     fn execute<'a>(
         &'a self,
         arguments: &'a str,
-        _context: &'a ExecutionContext,
+        context: &'a ExecutionContext,
     ) -> Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
         Box::pin(async move {
             let (response, receiver) = oneshot::channel();
@@ -101,6 +102,7 @@ impl AnyTool for HostTool {
                 .send(HostToolRequest {
                     name: self.name.clone(),
                     arguments: arguments.to_string(),
+                    parent_tool_call_id: context.model_tool_call_id().map(str::to_owned),
                     timeout: self.timeout,
                     response,
                 })

@@ -7,16 +7,20 @@ use std::time::Duration;
 use futures_core::Stream;
 use mirror_protocol::agent_rpc_client::AgentRpcClient;
 use mirror_protocol::daemon::{
-    AgentConfiguration, AttachWorkspaceResponse, GetConversationMessagesResponse, Workspace,
+    transcript_history_service_client::TranscriptHistoryServiceClient, AgentConfiguration,
+    AttachWorkspaceResponse, BatchGetDiffsRequest, BatchGetDiffsResponse,
+    GetConversationMessagesResponse, GetTranscriptPageRequest, Workspace, WorkspaceKind,
 };
 use mirror_protocol::mirror::{
     mirror_rpc_client::MirrorRpcClient, ForkSessionRequest, ForkSessionResponse,
-    ForkWorkspaceRequest, ForkWorkspaceResponse,
+    ForkWorkspaceRequest, ForkWorkspaceResponse, GetSessionRequest, SessionStatus,
 };
+use mirror_protocol::worker_lifecycle_service_client::WorkerLifecycleServiceClient;
 use mirror_protocol::{
-    chat_record, client_message, session_message, CallToolRequest, CallToolResponse, ClientMessage,
-    GetMessagesRequest, GetMessagesResponse, HostToolDefinition, HostToolResult, InferenceConfig,
-    InputAck, InputNack, InputNackReason, SessionMessage, SetApprovalMode,
+    agent_message, chat_record, client_message, session_message, AgentMessage, ApprovalMode,
+    CallToolRequest, CallToolResponse, ClientMessage, GetMessagesRequest, GetMessagesResponse,
+    HostToolDefinition, HostToolResult, InferenceConfig, InputAck, InputNack, InputNackReason,
+    LogRecord, SessionMessage, SetApprovalMode,
 };
 use prost::Message;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -36,7 +40,9 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct Session {
     commands: mpsc::Sender<Command>,
+    startup_tools: Option<mirror_protocol::mirror::agent_definition::ToolAllowlist>,
     client: AgentRpcClient<Channel>,
+    history: TranscriptHistoryServiceClient<Channel>,
     lifecycle: MirrorRpcClient<Channel>,
     settings: watch::Receiver<Workspace>,
 }
@@ -120,6 +126,7 @@ enum Command {
 }
 
 struct SessionState {
+    worker_lifecycle: Option<WorkerLifecycleServiceClient<Channel>>,
     daemon_configuration: bool,
     id: String,
     spawner: Option<AgentSpawner>,
@@ -152,10 +159,16 @@ impl Session {
         host_client: String,
         daemon_configuration: bool,
         spawner: Option<AgentSpawner>,
-        snapshots: Option<crate::SpawnHandle>,
+        snapshots: Option<(crate::SpawnHandle, std::path::PathBuf)>,
         existing: ExistingSettings,
     ) -> Result<Self, Status> {
-        let lifecycle = MirrorRpcClient::new(channel.clone());
+        let worker_lifecycle = agent
+            .as_ref()
+            .map(|_| WorkerLifecycleServiceClient::new(channel.clone()));
+        let lifecycle =
+            MirrorRpcClient::new(channel.clone()).max_encoding_message_size(MAX_FRAME_BYTES);
+        let history = TranscriptHistoryServiceClient::new(channel.clone())
+            .max_decoding_message_size(4 * MAX_FRAME_BYTES);
         let mut client = AgentRpcClient::new(channel)
             .max_decoding_message_size(4 * MAX_FRAME_BYTES)
             .max_encoding_message_size(MAX_FRAME_BYTES);
@@ -165,15 +178,24 @@ impl Session {
         let id = workspace.session_id.clone();
         let opened = async {
             let mut projection = read_projection(&mut client, &id).await?;
+            // Startup usage precedes subscription; replay it until a live reading supersedes it.
+            for message in agent.iter().flat_map(|agent| &agent.startup_messages) {
+                if matches!(&message.payload, Some(session_message::Payload::RuntimeDelta(delta)) if matches!(delta.payload, Some(mirror_protocol::runtime_delta::Payload::ContextUsage(_))))
+                {
+                    projection.apply(message)?;
+                }
+            }
             let keep = existing == ExistingSettings::Keep && !projection.is_empty();
             let personal_context = match &snapshots {
-                Some(snapshots) if projection.is_empty() => {
+                Some((snapshots, _)) if projection.is_empty() => {
                     Some(snapshots.personal_context(workspace.id.clone()).await?)
                 }
                 _ => None,
             };
             let configuration_id = format!("daemon:configure:{}", Uuid::new_v4());
-            let approval_id = format!("{configuration_id}:approval");
+            let mut approval_mode = configuration.approval_mode;
+            let mut approval_notice = None;
+            let mut approval_id = format!("{configuration_id}:approval");
             let inspect = ClientMessage {
                 trace_parent: String::new(),
                 session_id: id.clone(),
@@ -197,7 +219,7 @@ impl Session {
                         )),
                     },
                     &approval_id,
-                    configuration.approval_mode,
+                    approval_mode,
                 )
                 .await?
             };
@@ -225,6 +247,20 @@ impl Session {
                     Some(session_message::Payload::InputAck(ack)) if ack.message_id == awaited => {
                         break
                     }
+                    Some(session_message::Payload::InputNack(nack))
+                        if pushed
+                            && nack.message_id == approval_id
+                            && approval_mode == ApprovalMode::Auto as i32 =>
+                    {
+                        approval_mode = ApprovalMode::Hitl as i32;
+                        approval_notice = Some(ask_mode_notice(&approval_id, &nack.error));
+                        approval_id = format!("{configuration_id}:approval-fallback");
+                        awaited = approval_id.clone();
+                        requests
+                            .send(approval_mode_request(&id, &approval_id, approval_mode))
+                            .await
+                            .map_err(|_| closed())?;
+                    }
                     Some(session_message::Payload::SessionSettings(settings)) if !pushed => {
                         live = Some(settings.clone());
                     }
@@ -239,7 +275,7 @@ impl Session {
                             &id,
                             Some((&inference_id, &inference)),
                             &approval_id,
-                            configuration.approval_mode,
+                            approval_mode,
                         )
                         .await?;
                         pushed = true;
@@ -272,35 +308,42 @@ impl Session {
             }
             // Initialization commits before subscription; retain runtime while refreshing history.
             projection.replace_history(read_projection(&mut client, &id).await?);
+            if workspace.kind == WorkspaceKind::Remote as i32
+                && turn_open(lifecycle.clone(), &id).await
+            {
+                projection.resume_turn();
+            }
             let settings = if !pushed {
                 let live = live.ok_or_else(|| {
                     Status::failed_precondition("worker acknowledged startup without settings")
                 })?;
                 (live.inference, Some(live.approval_mode))
             } else {
-                (Some(inference), Some(configuration.approval_mode))
+                (Some(inference), Some(approval_mode))
             };
-            Ok::<_, Status>((projection, requests, responses, settings))
+            Ok::<_, Status>((projection, requests, responses, settings, approval_notice))
         };
         // Hosted configuration includes repository and sandbox preparation.
         let timeout = Duration::from_secs(if snapshots.is_some() { 15 * 60 } else { 30 });
         let opened = tokio::time::timeout(timeout, opened)
             .await
             .unwrap_or_else(|_| Err(Status::deadline_exceeded("worker configuration timed out")));
-        let (projection, requests, responses, (inference, approval_mode)) = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                if let Some(agent) = agent.as_mut() {
-                    agent.close().await;
+        let (projection, requests, responses, (inference, approval_mode), approval_notice) =
+            match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    if let Some(agent) = agent.as_mut() {
+                        agent.close().await;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
         workspace.inference = inference;
         workspace.approval_mode = approval_mode;
         let (commands, receiver) = mpsc::channel(32);
         let (settings, observed_settings) = watch::channel(workspace);
         let state = SessionState {
+            worker_lifecycle,
             daemon_configuration,
             id,
             spawner: spawner.clone(),
@@ -323,14 +366,19 @@ impl Session {
             startup_messages: agent
                 .as_mut()
                 .map(|agent| std::mem::take(&mut agent.startup_messages))
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .into_iter()
+                .chain(approval_notice)
+                .collect(),
             executions: watch::channel(()).0,
             settings_requests: HashMap::new(),
             settings_bytes: 0,
             pending_responses: Vec::new(),
         };
-        tokio::spawn(state.run(agent, responses));
+        tokio::spawn(state.run(agent, responses, snapshots.map(|(_, home)| home)));
         Ok(Self {
+            history,
+            startup_tools: configuration.tools,
             commands,
             client,
             lifecycle,
@@ -371,8 +419,10 @@ impl Session {
                 reply,
             ))
             .await
-            .map_err(|_| closed())?;
-        result.await.map_err(|_| closed())?
+            .map_err(|_| Status::unavailable("worker stopped during attachment"))?;
+        result
+            .await
+            .map_err(|_| Status::unavailable("worker stopped during attachment"))?
     }
 
     /// Cancel pending attachment when shutdown needs its execution lease released.
@@ -494,12 +544,36 @@ impl Session {
         result.await.map_err(|_| closed())?
     }
 
+    /// Copy only non-secret launch preferences; the child obtains credentials on its own host.
+    pub fn fork_preferences(
+        &self,
+    ) -> Result<mirror_protocol::daemon::WorkspacePreferences, Status> {
+        let live = self.settings();
+        let config = live
+            .inference
+            .ok_or_else(|| Status::failed_precondition("parent inference settings unavailable"))?;
+        let mut preferences = live.preferences.unwrap_or_default();
+        preferences.approval_mode = live.approval_mode;
+        let definition = preferences.definition.get_or_insert_default();
+        definition.model = Some(config.model);
+        definition.model_api = config.api;
+        definition.model_base_url = Some(config.base_url.unwrap_or_default());
+        definition.reasoning_effort = config.reasoning_effort;
+        definition.tools_allowlist.clone_from(&self.startup_tools);
+        Ok(preferences)
+    }
+
     pub async fn fork(
         &self,
         request: ForkSessionRequest,
         mut lease: ExecutionLease,
     ) -> Result<ForkSessionResponse, Status> {
         let mut lifecycle = self.lifecycle.clone();
+        let snapshot = request.snapshot.is_some();
+        let mut request = tonic::Request::new(request);
+        if snapshot {
+            request.set_timeout(Duration::from_secs(10));
+        }
         tokio::select! {
             _ = lease.closed() => Err(Status::cancelled("attachment closed")),
             result = lifecycle.fork_session(request) => result.map(tonic::Response::into_inner),
@@ -542,36 +616,89 @@ impl Session {
         .map_err(|_| Status::deadline_exceeded("worker history read timed out"))?
     }
 
+    pub async fn batch_get_diffs(
+        &self,
+        selectors: BatchGetDiffsRequest,
+    ) -> Result<BatchGetDiffsResponse, Status> {
+        let mut request = tonic::Request::new(selectors.clone());
+        request.set_timeout(Duration::from_secs(10));
+        match self.history.clone().batch_get_diffs(request).await {
+            Ok(response) => Ok(response.into_inner()),
+            Err(error) if error.code() == tonic::Code::Unimplemented => {
+                // Older hosted servers expose only canonical history.
+                let mut batch = crate::transcript_diffs::DiffBatch::default();
+                for sequence in selectors.sequences {
+                    let page = self
+                        .get_messages(GetMessagesRequest {
+                            session_id: selectors.session_id.clone(),
+                            offset: sequence - 1,
+                            limit: 1,
+                        })
+                        .await?;
+                    batch.push(sequence, page.messages)?;
+                }
+                Ok(batch.finish())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Read the hosted log immediately before a display cursor without replaying the session.
     pub async fn hosted_history_before(
         &self,
         session_id: &str,
         before: u64,
         limit: u32,
+        mut omit_diffs: bool,
     ) -> Result<GetConversationMessagesResponse, Status> {
         // Hosted sequences start at one; GetMessages offsets count preceding records.
         let mut end = before.saturating_sub(1).min(i64::MAX as u64);
         let mut count = end.min(u64::from(history_page_limit(limit)));
         while count > 0 {
             let offset = end - count;
-            let page = self
-                .get_messages(GetMessagesRequest {
+            let (messages, total, omitted) = if omit_diffs {
+                let mut request = tonic::Request::new(GetTranscriptPageRequest {
                     session_id: session_id.to_owned(),
                     offset,
                     limit: count as u32,
-                })
-                .await?;
-            if page.total < end {
+                    omit_diffs: true,
+                });
+                request.set_timeout(Duration::from_secs(10));
+                match self.history.clone().get_transcript_page(request).await {
+                    Ok(response) => {
+                        let page = response.into_inner();
+                        (page.messages, page.total, page.omitted_diff_ids)
+                    }
+                    Err(error) if error.code() == tonic::Code::Unimplemented => {
+                        omit_diffs = false;
+                        continue;
+                    }
+                    Err(error) if error.code() == tonic::Code::OutOfRange && count > 1 => {
+                        count /= 2;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                let page = self
+                    .get_messages(GetMessagesRequest {
+                        session_id: session_id.to_owned(),
+                        offset,
+                        limit: count as u32,
+                    })
+                    .await?;
+                (page.messages, page.total, Vec::new())
+            };
+            if total < end {
                 // A caller may supply any exclusive upper bound, including one past the head.
-                end = page.total;
+                end = total;
                 count = count.min(end);
                 continue;
             }
-            let received = page.messages.len() as u64;
+            let received = messages.len() as u64;
             if received == 0
                 || received > count
-                || page
-                    .messages
+                || messages
                     .iter()
                     .enumerate()
                     .any(|(i, entry)| entry.sequence != Some(offset + i as u64 + 1))
@@ -583,7 +710,12 @@ impl Session {
                 count = received;
                 continue;
             }
-            return history_page(page.messages.into_iter().rev(), offset, limit);
+            let mut page = history_page(messages.into_iter().rev(), offset, limit)?;
+            page.omitted_diff_ids = omitted
+                .into_iter()
+                .filter(|id| page.messages.iter().any(|entry| &entry.id == id))
+                .collect();
+            return Ok(page);
         }
         Ok(GetConversationMessagesResponse::default())
     }
@@ -720,12 +852,13 @@ impl SessionState {
         mut self,
         mut agent: Option<AgentProcess>,
         responses: impl Stream<Item = Result<SessionMessage, Status>>,
+        snapshot_home: Option<std::path::PathBuf>,
     ) {
+        let mut refresh = tokio::task::JoinSet::new();
         tokio::pin!(responses);
         let mut closing = None;
         let mut cleanup = tokio::time::interval(Duration::from_millis(100));
-        let startup_deadline = Instant::now() + Duration::from_secs(30);
-        let mut attached = false;
+        let mut idle_deadline = Instant::now() + Duration::from_secs(60);
         let outgoing = self.requests.clone();
         let failure = loop {
             tokio::select! {
@@ -748,8 +881,13 @@ impl SessionState {
                     }
                 }
                 _ = cleanup.tick() => {
-                    if !attached && Instant::now() >= startup_deadline { break closed(); }
-                    if attached { self.prune_clients(); }
+                    self.prune_clients();
+                    if !self.clients.is_empty() || self.executions.receiver_count() != 0 {
+                        idle_deadline = Instant::now() + Duration::from_secs(60);
+                    } else if Instant::now() >= idle_deadline {
+                        if self.retire_if_idle().await { break closed(); }
+                        idle_deadline = Instant::now() + Duration::from_secs(5);
+                    }
                 },
                 permit = outgoing.reserve(), if !self.failed_host_calls.is_empty() => {
                     let Ok(permit) = permit else { break closed(); };
@@ -768,8 +906,22 @@ impl SessionState {
                         });
                     }
                 },
+                _ = refresh.join_next(), if !refresh.is_empty() => {},
                 event = responses.next() => match event {
-                    Some(Ok(event)) => if let Err(error) = self.observe(event) { break error; },
+                    Some(Ok(event)) => {
+                        if matches!(&event.payload, Some(session_message::Payload::RuntimeDelta(d)) if matches!(&d.payload, Some(mirror_protocol::runtime_delta::Payload::CompactionStarted(start)) if start.refresh_personal_context)) && refresh.is_empty() {
+                            if let Some(home) = snapshot_home.clone() {
+                                let outgoing = outgoing.clone();
+                                let id = self.id.clone();
+                                refresh.spawn(async move {
+                                    if let Ok(snapshot) = crate::workspace::Remote::snapshot_context(&home).await {
+                                        let _ = outgoing.send(ClientMessage {session_id: id, personal_context: Some(snapshot), ..Default::default()}).await;
+                                    }
+                                });
+                            }
+                        }
+                        if let Err(error) = self.observe(event) { break error; }
+                    },
                     Some(Err(error)) => break error,
                     None => break closed(),
                 },
@@ -777,7 +929,9 @@ impl SessionState {
                     Some(Command::Snapshot(limit, reply)) => { let _ = reply.send(self.projection.snapshot(limit)); }
                     Some(Command::Reserve(client_id, host_tools, replaces_attachment_id, reply)) => {
                         let result = self.reserve(client_id, host_tools, replaces_attachment_id);
-                        attached |= result.is_ok();
+                        if result.is_ok() {
+                            idle_deadline = Instant::now() + Duration::from_secs(60);
+                        }
                         let _ = reply.send(result);
                     }
                     Some(Command::Attach(id, reply)) => { let _ = reply.send(self.attach(&id)); }
@@ -831,15 +985,38 @@ impl SessionState {
                 failure: failure.clone(),
             })));
         }
-        drop(self.commands);
         drop(self.pending_responses);
         if let Some(agent) = agent.as_mut() {
             agent.close().await;
         }
+        // A replacement must not race the old worker's database and sandbox teardown.
+        drop(self.commands);
         self.executions.closed().await;
         if let Some(reply) = closing {
             let _ = reply.send(());
         }
+    }
+
+    async fn retire_if_idle(&mut self) -> bool {
+        if !self.pending_responses.is_empty()
+            || !self.daemon_calls.is_empty()
+            || !self.daemon_results.is_empty()
+            || !self.host_calls.is_empty()
+            || !self.failed_host_calls.is_empty()
+        {
+            return false;
+        }
+        // Hosted workers outlive this disposable proxy; only local workers are stopped.
+        let Some(worker) = &mut self.worker_lifecycle else {
+            return true;
+        };
+        // Keep admission fenced while the worker atomically checks its execution state.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            worker.close_if_idle(mirror_protocol::CloseIfIdleRequest {}),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok_and(|response| response.into_inner().closed))
     }
 
     fn prune_clients(&mut self) {
@@ -1399,6 +1576,22 @@ async fn read_projection(
     Ok(projection)
 }
 
+async fn turn_open(mut lifecycle: MirrorRpcClient<Channel>, id: &str) -> bool {
+    let request = GetSessionRequest {
+        session_id: id.to_owned(),
+    };
+    let status = tokio::time::timeout(Duration::from_secs(5), lifecycle.get_session(request))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|response| response.into_inner().session)
+        .map(|session| session.status());
+    matches!(
+        status,
+        Some(SessionStatus::Running | SessionStatus::WaitingForApproval)
+    )
+}
+
 fn replay_start(replay: &[SessionMessage], tail_only: bool) -> SessionMessage {
     let history_prefix = replay
         .iter()
@@ -1436,6 +1629,34 @@ fn state_restored() -> SessionMessage {
     SessionMessage {
         payload: Some(session_message::Payload::StateRestored(())),
         ..Default::default()
+    }
+}
+
+fn ask_mode_notice(id: &str, reason: &str) -> SessionMessage {
+    SessionMessage {
+        payload: Some(session_message::Payload::AgentMessage(AgentMessage {
+            id: id.to_owned(),
+            payload: Some(agent_message::Payload::Log(LogRecord {
+                level: "warning".to_owned(),
+                text: format!(
+                    "Auto mode is unavailable, so this chat asks before running tools: {reason}"
+                ),
+            })),
+            ..AgentMessage::default()
+        })),
+        ..SessionMessage::default()
+    }
+}
+
+fn approval_mode_request(session_id: &str, message_id: &str, mode: i32) -> ClientMessage {
+    ClientMessage {
+        trace_parent: String::new(),
+        personal_context: None,
+        session_id: session_id.to_owned(),
+        message_id: message_id.to_owned(),
+        payload: Some(client_message::Payload::SetApprovalMode(SetApprovalMode {
+            mode,
+        })),
     }
 }
 
@@ -1479,12 +1700,13 @@ mod tests {
         mpsc::Sender<Result<SessionMessage, Status>>,
         mpsc::Receiver<ClientMessage>,
     ) {
-        fixture_with_spawner(None, false)
+        fixture_with_options(None, false, None)
     }
 
-    fn fixture_with_spawner(
+    fn fixture_with_options(
         spawner: Option<AgentSpawner>,
         daemon_configuration: bool,
+        worker_lifecycle: Option<WorkerLifecycleServiceClient<Channel>>,
     ) -> (
         Session,
         mpsc::Sender<Result<SessionMessage, Status>>,
@@ -1495,6 +1717,7 @@ mod tests {
         let (events, responses) = mpsc::channel(1);
         let (settings, observed) = watch::channel(Workspace::default());
         let state = SessionState {
+            worker_lifecycle,
             daemon_configuration,
             id: "session".into(),
             spawner,
@@ -1516,11 +1739,13 @@ mod tests {
             settings_bytes: 0,
             pending_responses: Vec::new(),
         };
-        tokio::spawn(state.run(None, ReceiverStream::new(responses)));
+        tokio::spawn(state.run(None, ReceiverStream::new(responses), None));
         let channel = Endpoint::from_static("http://unused.invalid").connect_lazy();
         (
             Session {
+                startup_tools: None,
                 commands,
+                history: TranscriptHistoryServiceClient::new(channel.clone()),
                 client: AgentRpcClient::new(channel.clone()),
                 lifecycle: MirrorRpcClient::new(channel),
                 settings: observed,
@@ -1553,6 +1778,119 @@ mod tests {
             .await
             .expect("attach");
         (stream, lease)
+    }
+
+    struct Lifecycle(mpsc::UnboundedSender<oneshot::Sender<Result<bool, Status>>>);
+
+    #[tonic::async_trait]
+    impl mirror_protocol::worker_lifecycle_service_server::WorkerLifecycleService for Lifecycle {
+        async fn close_if_idle(
+            &self,
+            _: Request<mirror_protocol::CloseIfIdleRequest>,
+        ) -> Result<Response<mirror_protocol::CloseIfIdleResponse>, Status> {
+            let (reply, result) = oneshot::channel();
+            self.0.send(reply).expect("observe idle check");
+            Ok(Response::new(mirror_protocol::CloseIfIdleResponse {
+                closed: result.await.expect("idle decision")?,
+            }))
+        }
+    }
+
+    async fn lifecycle_fixture() -> (
+        WorkerLifecycleServiceClient<Channel>,
+        mpsc::UnboundedReceiver<oneshot::Sender<Result<bool, Status>>>,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let (checks, received) = mpsc::unbounded_channel();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(
+                    mirror_protocol::worker_lifecycle_service_server::WorkerLifecycleServiceServer::new(
+                        Lifecycle(checks),
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server_io))),
+        );
+        let mut client_io = Some(client_io);
+        let channel = Endpoint::from_static("http://localhost")
+            .connect_with_connector(tower::service_fn(move |_| {
+                let io = client_io.take();
+                async move {
+                    io.map(hyper_util::rt::TokioIo::new)
+                        .ok_or_else(|| std::io::Error::other("already connected"))
+                }
+            }))
+            .await
+            .expect("lifecycle channel");
+        (WorkerLifecycleServiceClient::new(channel), received)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_cleanup_preserves_attachments_leases_and_reconnect_grace() {
+        let (worker, mut checks) = lifecycle_fixture().await;
+        let (session, _events, _requests) = fixture_with_options(None, false, Some(worker));
+        let (stream, lease) = attachment(&session, "host").await;
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_matches!(checks.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        drop(stream);
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_matches!(checks.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        drop(lease);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let (stream, lease) = attachment(&session, "host").await;
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_matches!(checks.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        drop((stream, lease));
+        checks
+            .recv()
+            .await
+            .expect("disconnected idle check")
+            .send(Ok(true))
+            .expect("retire");
+        session.commands.closed().await;
+        assert!(session.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_cleanup_keeps_busy_workers_reattachable_and_fences_retirement() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        let (worker, mut checks) = lifecycle_fixture().await;
+        let (session, _events, _requests) = fixture_with_options(None, false, Some(worker));
+        // Even a worker whose initial attachment was lost must not be killed while busy.
+        checks
+            .recv()
+            .await
+            .expect("unattached idle check")
+            .send(Ok(false))
+            .expect("worker busy");
+        let id = session
+            .reserve("host".into(), None, None)
+            .await
+            .expect("reattach busy worker")
+            .attachment_id;
+        session.release_reservation(id).await;
+        checks
+            .recv()
+            .await
+            .expect("retry idle check")
+            .send(Err(Status::unavailable("unknown idle state")))
+            .expect("check failed");
+        session
+            .snapshot(1)
+            .await
+            .expect("failed checks leave worker alive");
+        let idle = checks.recv().await.expect("next idle check");
+        let reserve = session.reserve("observer".into(), None, None);
+        tokio::pin!(reserve);
+        assert_matches!(
+            std::future::poll_fn(|context| Poll::Ready(reserve.as_mut().poll(context))).await,
+            Poll::Pending
+        );
+        idle.send(Ok(true)).expect("worker idle");
+        assert_matches!(reserve.await, Err(_));
+        assert!(session.is_closed());
     }
 
     #[tokio::test]
@@ -1594,6 +1932,7 @@ mod tests {
                                 ..Default::default()
                             },
                         ],
+                        ..Default::default()
                     },
                 )),
                 ..Default::default()
@@ -1602,6 +1941,60 @@ mod tests {
             .expect("inventory event");
         let event = observer.next().await.expect("inventory").expect("event");
         assert_matches!(event.payload, Some(session_message::Payload::ToolInventory(tools)) if tools.tools[0].unavailable_reason.is_some() && tools.tools[1].unavailable_reason.is_none());
+        session.close().await;
+    }
+
+    #[tokio::test]
+    async fn tool_inventory_keeps_skills_while_marking_disconnected_desktop_tools() {
+        let (session, events, _requests) = fixture();
+        let id = session
+            .reserve("observer".into(), None, None)
+            .await
+            .expect("reserve observer")
+            .attachment_id;
+        let lease = session.authorize(id.clone(), false).await.expect("lease");
+        let observer = session
+            .attach(
+                id,
+                tokio_stream::pending(),
+                lease,
+                AttachmentRecovery::InBand,
+            )
+            .await
+            .expect("attach observer");
+        tokio::pin!(observer);
+        observer.next().await.expect("replay").expect("replay done");
+        let skills = vec![
+            mirror_protocol::SkillSummary {
+                name: "review".into(),
+                description: "Review code.".into(),
+            },
+            mirror_protocol::SkillSummary {
+                name: "plugin:check".into(),
+                description: "Check a plugin.".into(),
+            },
+        ];
+
+        events
+            .send(Ok(SessionMessage {
+                payload: Some(session_message::Payload::ToolInventory(
+                    mirror_protocol::ToolInventory {
+                        tools: vec![mirror_protocol::ToolAvailability {
+                            name: "desktop_commands".into(),
+                            source: "host".into(),
+                            enabled: true,
+                            ..Default::default()
+                        }],
+                        skills: skills.clone(),
+                    },
+                )),
+                ..Default::default()
+            }))
+            .await
+            .expect("inventory event");
+        let event = observer.next().await.expect("inventory").expect("event");
+
+        assert_matches!(event.payload, Some(session_message::Payload::ToolInventory(inventory)) if inventory.tools[0].unavailable_reason.is_some() && inventory.skills == skills);
         session.close().await;
     }
 
@@ -1820,7 +2213,7 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_mcp_defaults_cannot_be_replaced_by_an_attached_frontend() {
-        let (session, _events, mut requests) = fixture_with_spawner(None, true);
+        let (session, _events, mut requests) = fixture_with_options(None, true, None);
         let attachment = session
             .reserve("host".into(), Some(Vec::new()), None)
             .await
@@ -1902,7 +2295,7 @@ mod tests {
     #[tokio::test]
     async fn daemon_tools_cannot_be_answered_or_detached_by_a_frontend() {
         let (commands, mut calls) = mpsc::channel(1);
-        let (session, events, mut requests) = fixture_with_spawner(
+        let (session, events, mut requests) = fixture_with_options(
             Some(AgentSpawner {
                 registry: crate::SpawnHandle {
                     remote_connections: Default::default(),
@@ -1912,6 +2305,7 @@ mod tests {
                 worker_id: "worker".into(),
             }),
             true,
+            None,
         );
         let attachment = session
             .reserve("host".into(), Some(Vec::new()), None)

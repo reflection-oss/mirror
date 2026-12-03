@@ -59,6 +59,14 @@ def _render(snapshot: state.State, width: int) -> str:
       actions.WorkerFailed('UNAUTHENTICATED: sign in to the provider'),
       'Agent error: UNAUTHENTICATED: sign in to the provider Press Enter to retry.',
     ),
+    (
+      actions.WorkerFailed(
+        'Running Mirror daemon (0.3540.1) does not match this CLI.',
+        suggest_daemon_restart=True,
+      ),
+      'Agent error: Running Mirror daemon (0.3540.1) does not match this CLI. '
+      'Press Enter to retry, or run /daemon-restart.',
+    ),
   ],
 )
 def test_render_explains_failure_and_recovery(

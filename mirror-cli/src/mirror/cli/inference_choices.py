@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import pathlib
 from typing import cast
 
 import httpx2
@@ -37,14 +39,6 @@ _OPENAI_NON_CHAT = (
   'sora',
 )
 
-# Offline subset of Codex rust-v0.162.1's bundled catalog, not account discovery.
-# https://github.com/openai/codex/blob/rust-v0.162.1/codex-rs/models-manager/models.json
-_CODEX_MODELS = (
-  ('gpt-6-astra', 'GPT-6-Astra'),
-  ('gpt-6.1-sol', 'GPT-6.1-Sol'),
-  ('gpt-5.6-sol', 'GPT-5.6-Sol'),
-)
-
 REASONING_EFFORTS = (
   'none',
   'low',
@@ -63,12 +57,13 @@ PROTOCOL_KEY_ENV = {
   'vercel': 'AI_GATEWAY_API_KEY',
 }
 
-GEMINI_CHOICES = (
+GEMINI_CHOICES = tuple(
   selection.Choice(
-    models.GEMINI_MODEL,
-    'Gemini 4 Argon',
-    'gemini-4-argon · 1,048,576 shared ctx · 65,536 max output · paid API',
-  ),
+    model_id,
+    label,
+    f'{model_id} · 1,048,576 shared ctx · 65,536 max output · paid API',
+  )
+  for model_id, label in models.GEMINI_MODELS.items()
 )
 
 
@@ -79,7 +74,13 @@ def effort_label(effort: str) -> str:
 
 def codex_logged_in() -> bool:
   """Whether a Codex login exists for ChatGPT plan billing."""
-  return os.path.exists(os.path.expanduser('~/.codex/auth.json'))
+  return _codex_auth_path().is_file()
+
+
+def _codex_auth_path() -> pathlib.Path:
+  return pathlib.Path(
+    os.environ.get('MIRROR_CODEX_AUTH_PATH', '~/.codex/auth.json')
+  ).expanduser()
 
 
 def ready(api: str) -> bool:
@@ -113,7 +114,7 @@ async def protocol_models(api: str) -> tuple[selection.Choice, ...]:
   if api == 'vercel':
     return await fetch_vercel_models()
   if api == 'openai-codex-responses':
-    return codex_choices()
+    return await fetch_codex_models()
   if api == 'gemini':
     return GEMINI_CHOICES
   return default_choices(api)
@@ -231,12 +232,65 @@ def _vercel_choices(payload: object) -> tuple[selection.Choice, ...]:
   return tuple(choices)
 
 
-def codex_choices() -> tuple[selection.Choice, ...]:
-  """Offline choices; the subscription backend still decides account access."""
-  return tuple(
-    selection.Choice(model_id, label, model_id)
-    for model_id, label in _CODEX_MODELS
-  )
+async def fetch_codex_models() -> tuple[selection.Choice, ...]:
+  """Fetch account-visible ChatGPT models without refreshing the Codex login."""
+  try:
+    auth: object = json.loads(_codex_auth_path().read_text())
+    tokens = (
+      cast(dict[str, object], auth).get('tokens')
+      if isinstance(auth, dict)
+      else None
+    )
+    if not isinstance(tokens, dict):
+      raise ValueError('Missing Codex tokens')
+    tokens = cast(dict[str, object], tokens)
+    token = tokens.get('access_token')
+    account = tokens.get('account_id')
+    if (
+      not isinstance(token, str)
+      or not token
+      or not isinstance(account, str)
+      or not account
+    ):
+      raise ValueError('Missing Codex credentials')
+    payload = await _fetch_json(
+      'https://chatgpt.com/backend-api/codex/models',
+      headers={
+        'Authorization': f'Bearer {token}',
+        'ChatGPT-Account-Id': account,
+        'originator': 'mirror',
+      },
+      # Match desktop discovery: Codex gates new models on client version.
+      params={'client_version': '0.171.0'},
+    )
+  except (OSError, ValueError, httpx2.HTTPError):
+    # Never surface credential-file contents or upstream diagnostics.
+    raise ValueError(
+      'Could not load ChatGPT models. Run codex login, then retry.'
+    ) from None
+  return codex_choices(payload)
+
+
+def codex_choices(payload: object) -> tuple[selection.Choice, ...]:
+  """Turn a Codex catalog into visible model choices."""
+  if not isinstance(payload, dict):
+    raise ValueError('Invalid ChatGPT model catalog')
+  entries = cast(dict[str, object], payload).get('models')
+  if not isinstance(entries, list):
+    raise ValueError('Invalid ChatGPT model catalog')
+  choices: list[selection.Choice] = []
+  for entry in _catalog_entries({'data': cast(list[object], entries)}):
+    model_id = entry.get('slug')
+    if (
+      not isinstance(model_id, str)
+      or not model_id.strip()
+      or entry.get('visibility') != 'list'
+    ):
+      continue
+    name = entry.get('display_name')
+    label = name if isinstance(name, str) and name.strip() else model_id
+    choices.append(selection.Choice(model_id, label, model_id))
+  return tuple(choices)
 
 
 async def _fetch_json(
@@ -249,6 +303,17 @@ async def _fetch_json(
     response = await client.get(url, headers=headers, params=params)
     response.raise_for_status()
     return response.json()
+
+
+async def fetch_server_models(endpoint: str) -> tuple[selection.Choice, ...]:
+  """List selectable models from the worker's configured inference server."""
+  payload = await _fetch_json(f'{endpoint}/models')
+  return tuple(
+    selection.Choice(model_id, name)
+    for entry in _catalog_entries(payload)
+    if isinstance(model_id := entry.get('id'), str)
+    and isinstance(name := entry.get('name'), str)
+  )
 
 
 async def fetch_reflection_models() -> tuple[selection.Choice, ...]:

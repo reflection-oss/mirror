@@ -5,12 +5,13 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use mirror_protocol::daemon::{
     create_workspace_request::Source, AgentLaunch, AgentLaunchOutcome, AttachWorkspaceRequest,
     AttachWorkspaceResponse, ConfigureDaemonRequest, CreateWorkspaceRequest,
     DeleteWorkspaceRequest, GetFrontendDefaultsResponse, RemoteSource, ResolveDirectoryRequest,
     ResolveDirectoryResponse, SwitchWorkspaceSessionRequest, UpdateWorkspaceRequest,
-    WatchWorkspacesRequest, WatchWorkspacesResponse, Workspace, WorkspaceState,
+    WatchWorkspacesRequest, WatchWorkspacesResponse, Workspace, WorkspaceKind, WorkspaceState,
 };
 use mirror_protocol::mirror::{
     ForkSessionRequest, ForkSessionResponse, ForkWorkspaceRequest, ForkWorkspaceResponse,
@@ -25,10 +26,11 @@ use uuid::Uuid;
 use crate::{AgentSpawner, PreparedSpawn, SpawnHandle, SpawnMode, SpawnTask};
 
 use crate::workspace::{
-    create_workspace, delete_files, describe_repository, discover_workspaces, from_configuration,
-    open_workspace, parse_remote_endpoint, prepare_sandbox_workspace, sandbox_configuration,
-    update_workspace, workspace_snapshot, Remote, RemoteConnections, Repository,
-    Workspace as ExecutionWorkspace, WorkspaceRecord, WorkspaceStore,
+    create_workspace, delete_files, describe_repository, discover_workspaces, finish_workspace,
+    from_configuration, open_workspace, parse_remote_endpoint, prepare_sandbox_workspace,
+    provision_worktree, reserve_workspace, sandbox_configuration, update_workspace,
+    workspace_snapshot, Remote, RemoteConnections, Repository, Workspace as ExecutionWorkspace,
+    WorkspaceRecord, WorkspaceStore,
 };
 use crate::{AgentOptions, ExecutionLease, ExistingSettings, FrontendDefaults, Session};
 
@@ -44,7 +46,11 @@ pub struct WorkspaceRegistry {
 }
 
 type Reply<T> = oneshot::Sender<Result<T, Status>>;
-type Execution = (Arc<dyn ExecutionWorkspace>, ExecutionLease);
+type Execution = (
+    Arc<dyn ExecutionWorkspace>,
+    ExecutionLease,
+    crate::workspace::PersistentTerminals,
+);
 
 pub enum Command {
     PrepareSpawn(AgentSpawner, String, SpawnTask, Reply<PreparedSpawn>),
@@ -69,6 +75,7 @@ pub enum Command {
     SwitchSession(SwitchWorkspaceSessionRequest, Reply<Workspace>),
     Open(String, Reply<Workspace>),
     Close(String, Reply<()>),
+    DeleteSideChat(mirror_protocol::daemon::DeleteSideChatRequest, Reply<()>),
     Delete(DeleteWorkspaceRequest, Reply<()>),
     DeleteHosted(DeleteWorkspaceRequest, Reply<Option<String>>),
     Attach(Box<AttachWorkspaceRequest>, Reply<AttachWorkspaceResponse>),
@@ -79,12 +86,13 @@ pub enum Command {
         Reply<(Session, ExecutionLease)>,
     ),
     Execution(String, Reply<Execution>),
-    Fork(String, ForkSessionRequest, Reply<ForkSessionResponse>),
+    Fork(String, ForkSessionRequest, bool, Reply<ForkSessionResponse>),
     ForkWorkspace(String, ForkWorkspaceRequest, Reply<ForkWorkspaceResponse>),
     StopIfIdle(Reply<()>),
 }
 
 struct SessionRoute {
+    terminals: crate::workspace::PersistentTerminals,
     instance_id: String,
     host_spawning: bool,
     session: Session,
@@ -146,11 +154,24 @@ impl WorkspaceRegistry {
         let (shutdown, mut stopping) = watch::channel(false);
         let task = tokio::spawn(async move {
             let mut remote_starts = JoinSet::new();
+            let mut worktrees = FuturesUnordered::new();
+            let mut waiting = BTreeMap::<String, Vec<Reply<Workspace>>>::new();
             let mut cleanup = tokio::time::interval(std::time::Duration::from_millis(100));
             loop {
                 let command = tokio::select! {
                     biased;
                     _ = stopping.changed() => break,
+                    Some((record, result)) = worktrees.next(), if !worktrees.is_empty() => {
+                        let record: WorkspaceRecord = record;
+                        let replies = waiting.remove(&record.workspace.id).unwrap_or_default();
+                        let result = finish_workspace(&mut state.store, record, result).await
+                            .map(|workspace| state.project(workspace));
+                        for reply in replies {
+                            let _ = reply.send(result.clone());
+                        }
+                        state.publish();
+                        continue;
+                    }
                     Some(started) = remote_starts.join_next_with_id(), if !remote_starts.is_empty() => {
                         state.finish_remote(started).await;
                         state.publish();
@@ -231,6 +252,44 @@ impl WorkspaceRegistry {
                     Command::PersonalContext(id, reply) => {
                         let _ = reply.send(state.personal_context(&id).await);
                     }
+                    Command::Create(request, reply)
+                        if matches!(request.source, Some(Source::WorktreeFrom(_))) =>
+                    {
+                        if worktrees.len() >= 8 && state.store.get(&request.workspace_id).is_none()
+                        {
+                            let _ = reply.send(Err(Status::resource_exhausted(
+                                "too many worktrees being created",
+                            )));
+                            continue;
+                        }
+                        match reserve_workspace(&mut state.store, request, None).await {
+                            Ok((mut record, true)) => {
+                                let options = state.options.clone();
+                                waiting.insert(record.workspace.id.clone(), vec![reply]);
+                                worktrees.push(async move {
+                                    let result = provision_worktree(&options, &mut record).await;
+                                    (record, result)
+                                });
+                            }
+                            Ok((record, false)) => {
+                                if let Some(replies) = waiting.get_mut(&record.workspace.id) {
+                                    replies.retain(|reply| !reply.is_closed());
+                                    if replies.len() < 16 {
+                                        replies.push(reply);
+                                    } else {
+                                        let _ = reply.send(Err(Status::resource_exhausted(
+                                            "worktree creation waiter limit reached",
+                                        )));
+                                    }
+                                } else {
+                                    let _ = reply.send(Ok(state.project(record.workspace)));
+                                }
+                            }
+                            Err(error) => {
+                                let _ = reply.send(Err(error));
+                            }
+                        }
+                    }
                     Command::Create(request, reply) => {
                         let result =
                             create_workspace(&state.options, &mut state.store, request, None)
@@ -255,6 +314,9 @@ impl WorkspaceRegistry {
                     }
                     Command::Close(id, reply) => {
                         let _ = reply.send(state.close(&id).await);
+                    }
+                    Command::DeleteSideChat(request, reply) => {
+                        let _ = reply.send(state.delete_side_chat(request).await);
                     }
                     Command::Delete(request, reply) => {
                         let _ = reply.send(state.delete(request, false).await.map(|_| ()));
@@ -285,15 +347,16 @@ impl WorkspaceRegistry {
                     Command::Execution(id, reply) => {
                         let _ = reply.send(state.execution(&id).await);
                     }
-                    Command::Fork(id, request, reply) => {
-                        let _ = reply.send(state.fork(&id, request).await);
+                    Command::Fork(id, request, side_chat, reply) => {
+                        let _ = reply.send(state.fork(&id, request, side_chat).await);
                     }
                     Command::ForkWorkspace(id, request, reply) => {
                         let _ = reply.send(state.fork_workspace(&id, request).await);
                     }
                     Command::StopIfIdle(reply) => {
                         state.refresh().await;
-                        if !receiver.is_empty()
+                        if !worktrees.is_empty()
+                            || !receiver.is_empty()
                             || !state.sessions.is_empty()
                             || !state.pending_remotes.is_empty()
                         {
@@ -444,6 +507,14 @@ impl WorkspaceRegistry {
         self.submit(Command::Close(id, reply))?;
         result.await.map_err(|_| unavailable())?
     }
+    pub async fn delete_side_chat(
+        &self,
+        request: mirror_protocol::daemon::DeleteSideChatRequest,
+    ) -> Result<(), Status> {
+        let (reply, result) = oneshot::channel();
+        self.submit(Command::DeleteSideChat(request, reply))?;
+        result.await.map_err(|_| unavailable())?
+    }
     pub async fn delete(&self, request: DeleteWorkspaceRequest) -> Result<(), Status> {
         let (reply, result) = oneshot::channel();
         self.submit(Command::Delete(request, reply))?;
@@ -487,9 +558,10 @@ impl WorkspaceRegistry {
         &self,
         id: String,
         request: ForkSessionRequest,
+        side_chat: bool,
     ) -> Result<ForkSessionResponse, Status> {
         let (reply, result) = oneshot::channel();
-        self.submit(Command::Fork(id, request, reply))
+        self.submit(Command::Fork(id, request, side_chat, reply))
             .map_err(|error| match error.code() {
                 tonic::Code::ResourceExhausted => {
                     Status::aborted(format!("fork was not started: {}", error.message()))
@@ -946,9 +1018,9 @@ impl RegistryState {
             }
             return;
         }
-        if self.sessions.len() + self.pending_remotes.len() >= 64 {
+        if self.pending_remotes.len() >= 32 {
             let _ = reply.send(Err(Status::resource_exhausted(
-                "live session limit reached",
+                "remote startup limit reached",
             )));
             return;
         }
@@ -976,7 +1048,7 @@ impl RegistryState {
         } else {
             ExistingSettings::Keep
         };
-        let snapshots = self.spawns.clone();
+        let snapshots = (self.spawns.clone(), self.options.home.clone());
         let client_id = request.client_id.clone();
         let remote_endpoint = endpoint.clone();
         let connections = self.spawns.remote_connections.clone();
@@ -1003,6 +1075,7 @@ impl RegistryState {
             )
             .await?;
             Ok(SessionRoute {
+                terminals: Default::default(),
                 instance_id: Uuid::new_v4().to_string(),
                 host_spawning: false,
                 session,
@@ -1102,9 +1175,6 @@ impl RegistryState {
                     "remote attachment is not ready",
                 ));
             }
-            if self.sessions.len() + self.pending_remotes.len() >= 64 {
-                return Err(Status::resource_exhausted("live session limit reached"));
-            }
             let mut configuration = if request.use_daemon_configuration {
                 if request.configuration.is_some() {
                     return Err(Status::invalid_argument(
@@ -1118,6 +1188,24 @@ impl RegistryState {
                     Status::failed_precondition("configuration is required to start a worker")
                 })?
             };
+            // A frontend can narrow the inherited allowlist but cannot widen it on reopen.
+            if record
+                .workspace
+                .side_chat_origin
+                .as_ref()
+                .is_some_and(|origin| origin.session_id == record.workspace.session_id)
+            {
+                if let Some(allowed) = record
+                    .workspace
+                    .preferences
+                    .as_ref()
+                    .and_then(|prefs| prefs.definition.as_ref())
+                    .and_then(|definition| definition.tools_allowlist.as_ref())
+                {
+                    let tools = configuration.tools.get_or_insert_with(|| allowed.clone());
+                    tools.names.retain(|name| allowed.names.contains(name));
+                }
+            }
             if configuration.inference.as_ref().is_none_or(|inference| {
                 inference.model.is_empty() || inference.api.as_ref().is_none_or(String::is_empty)
             }) {
@@ -1224,6 +1312,7 @@ impl RegistryState {
             self.sessions.insert(
                 request.workspace_id.clone(),
                 SessionRoute {
+                    terminals: Default::default(),
                     instance_id,
                     host_spawning,
                     session,
@@ -1298,7 +1387,7 @@ impl RegistryState {
             .get(id)
             .and_then(|id| self.sessions.get(id))
             .ok_or_else(|| Status::permission_denied("attachment worker stopped"))?;
-        Ok((route.workspace.clone(), lease))
+        Ok((route.workspace.clone(), lease, route.terminals.clone()))
     }
 
     async fn close(&mut self, id: &str) -> Result<(), Status> {
@@ -1307,6 +1396,7 @@ impl RegistryState {
             .get(id)
             .ok_or_else(|| Status::not_found("workspace not found"))?
             .clone();
+        record.check_not_creating_worktree()?;
         self.cancel_remote(id);
         if let Some(route) = self.sessions.get(id) {
             route.session.close().await;
@@ -1320,6 +1410,30 @@ impl RegistryState {
         Ok(())
     }
 
+    async fn delete_side_chat(
+        &mut self,
+        request: mirror_protocol::daemon::DeleteSideChatRequest,
+    ) -> Result<(), Status> {
+        let workspace = self
+            .store
+            .records()
+            .map(|r| &r.workspace)
+            .find(|w| w.session_id == request.session_id)
+            .ok_or_else(|| Status::not_found("side chat not found"))?;
+        if workspace.kind() != WorkspaceKind::Directory
+            || !workspace.previous_session_ids.is_empty()
+            || !workspace.side_chat_origin.as_ref().is_some_and(|origin| {
+                origin.session_id == request.session_id
+                    && origin.parent_session_id == request.parent_session_id
+            })
+        {
+            return Err(Status::failed_precondition("side chat binding changed"));
+        }
+        let id = workspace.id.clone();
+        self.close(&id).await?;
+        self.store.remove(&id).await
+    }
+
     async fn delete(
         &mut self,
         request: DeleteWorkspaceRequest,
@@ -1330,6 +1444,7 @@ impl RegistryState {
             .get(&request.workspace_id)
             .ok_or_else(|| Status::not_found("workspace not found"))?
             .clone();
+        record.check_not_creating_worktree()?;
         if self
             .sessions
             .get(&request.workspace_id)
@@ -1397,9 +1512,14 @@ impl RegistryState {
         &mut self,
         id: &str,
         request: ForkSessionRequest,
+        side_chat: bool,
     ) -> Result<ForkSessionResponse, Status> {
         let (session, lease) = self
-            .authorize(id, Some(&request.source_session_id), false)
+            .authorize(
+                id,
+                Some(&request.source_session_id),
+                request.snapshot.is_some(),
+            )
             .await?;
         let workspace_id = self
             .attachments
@@ -1411,15 +1531,57 @@ impl RegistryState {
             .ok_or_else(|| Status::not_found("workspace not found"))?
             .clone();
         let remote = matches!(source.creation.source, Some(Source::Remote(_)));
+        let mut workspace = source.workspace;
+        let parent = side_chat.then(|| request.source_session_id.clone());
+        if request.snapshot.is_some() {
+            if workspace.kind() != WorkspaceKind::Directory {
+                return Err(Status::unimplemented(
+                    "fork snapshots require a directory workspace",
+                ));
+            }
+            workspace.preferences = Some(session.fork_preferences()?);
+        }
+        if side_chat {
+            let siblings: std::collections::BTreeSet<_> = self
+                .store
+                .records()
+                .filter_map(|record| {
+                    let sibling = &record.workspace;
+                    sibling
+                        .side_chat_origin
+                        .as_ref()
+                        .filter(|origin| {
+                            origin.session_id == sibling.session_id
+                                && origin.parent_session_id == request.source_session_id
+                        })
+                        .map(|_| sibling.name.as_str())
+                })
+                .collect();
+            let mut number = siblings.len() + 1;
+            loop {
+                workspace.name = format!("Side chat {number}");
+                if !siblings.contains(workspace.name.as_str()) {
+                    break;
+                }
+                number += 1;
+            }
+            workspace.agent_launch = None;
+        }
         let response = session.fork(request, lease).await?;
         let id = if remote {
             response.session_id.clone()
         } else {
             Uuid::new_v4().to_string()
         };
-        let mut workspace = source.workspace;
         workspace.id = id.clone();
         workspace.session_id = response.session_id.clone();
+        workspace.side_chat_origin =
+            parent.map(
+                |parent_session_id| mirror_protocol::daemon::SideChatOrigin {
+                    session_id: response.session_id.clone(),
+                    parent_session_id,
+                },
+            );
         workspace.previous_session_ids.clear();
         workspace.state = WorkspaceState::Available as i32;
         let creation = CreateWorkspaceRequest {
@@ -1636,6 +1798,24 @@ mod tests {
         assert!(failed.workspaces[0].error.is_some());
         std::fs::remove_dir(root.join(".mirror/AGENTS.md")).expect("remove invalid file");
         std::fs::write(root.join(".mirror/AGENTS.md"), "Original guidance").expect("instructions");
+        let skills = root.join("dotfiles/skills");
+        let skill = skills.join("plan");
+        std::fs::create_dir_all(&skill).expect("skill directory");
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\ndescription: Plan work\n---\nWrite a plan.",
+        )
+        .expect("skill");
+        std::os::unix::fs::symlink(&skills, root.join(".mirror/skills")).expect("link skill root");
+        let external = root.join("external.md");
+        std::fs::write(
+            &external,
+            "---\ndescription: External skill\n---\nNot for upload.",
+        )
+        .expect("external skill");
+        std::fs::create_dir(skills.join("external")).expect("external skill directory");
+        std::os::unix::fs::symlink(external, skills.join("external/SKILL.md"))
+            .expect("link external skill");
         std::fs::write(root.join("fail-startup"), "").expect("fail after snapshot");
         assert_matches!(registry.attach(attachment.clone()).await, Err(_));
         let first = received.recv().await.expect("startup message");
@@ -1654,6 +1834,9 @@ mod tests {
         );
         registry.shutdown();
         task.await.expect("stopped");
+        let forwarded = &first.personal_context.as_ref().expect("snapshot").skills;
+        assert_matches!(forwarded.as_slice(), [skill] if skill.name == "plan" && skill.body == "Write a plan.");
+        std::fs::remove_dir_all(skill).expect("remove skill before retry");
         std::fs::write(root.join(".mirror/AGENTS.md"), "Replacement")
             .expect("changed instructions");
         std::fs::remove_file(root.join("fail-startup")).expect("allow startup");
@@ -1692,6 +1875,81 @@ mod tests {
             .await
             .expect("attach without discovery");
         assert_matches!(received.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        registry.shutdown();
+        task.await.expect("stopped");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn more_than_64_resident_sessions_can_attach() {
+        let home = tempfile::tempdir().expect("home");
+        let root = home.path();
+        let options = AgentOptions {
+            executable: root.join("unused"),
+            bundle: root.into(),
+            database: root.join("unused.db"),
+            home: root.into(),
+            runtime_directory: root.into(),
+            state_directory: root.into(),
+            path: String::new(),
+        };
+        let models = isolated_models(root, &options).await;
+        let (registry, task) = WorkspaceRegistry::spawn(options, models.service.clone())
+            .await
+            .expect("registry");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let endpoint = format!("http://{}", listener.local_addr().expect("address"));
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(AgentRpcServer::new(FixtureAgent(root.into(), None)))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let mut streams = Vec::new();
+        for _ in 0..65 {
+            let id = Uuid::new_v4().to_string();
+            registry
+                .create(CreateWorkspaceRequest {
+                    workspace_id: id.clone(),
+                    source: Some(Source::Remote(RemoteSource {
+                        session_id: Some(id.clone()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                })
+                .await
+                .expect("create workspace");
+            let attached = registry
+                .attach(AttachWorkspaceRequest {
+                    workspace_id: id,
+                    client_id: Uuid::new_v4().to_string(),
+                    remote_endpoint: Some(endpoint.clone()),
+                    configuration: Some(AgentConfiguration {
+                        inference: Some(InferenceConfig::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .expect("attach without a resident-session cap");
+            let (session, lease) = registry
+                .authorize(attached.attachment_id.clone(), None, false)
+                .await
+                .expect("authorize");
+            streams.push(
+                session
+                    .attach(
+                        attached.attachment_id,
+                        tokio_stream::pending(),
+                        lease,
+                        crate::AttachmentRecovery::InBand,
+                    )
+                    .await
+                    .expect("keep attachment live"),
+            );
+        }
+        assert_eq!(registry.live_sessions.borrow().len(), 65);
         registry.shutdown();
         task.await.expect("stopped");
         server.abort();
@@ -1738,6 +1996,87 @@ mod tests {
             .await
             .expect("retained catalog");
         assert_matches!(retained.workspaces.as_slice(), [workspace] if workspace.id == id);
+        registry.shutdown();
+        task.await.expect("shutdown");
+        models.close().await;
+    }
+
+    #[tokio::test]
+    async fn slow_worktree_keeps_its_reservation_and_does_not_block_the_registry() {
+        let directory = tempfile::tempdir().expect("fixture");
+        let root = directory.path().canonicalize().expect("fixture root");
+        std::fs::create_dir_all(root.join(".jj/repo")).expect("fixture repository");
+        for name in ["started", "release"] {
+            nix::unistd::mkfifo(&root.join(name), nix::sys::stat::Mode::S_IRWXU)
+                .expect("fixture fifo");
+        }
+        std::fs::write(root.join("jj"), r#"#!/bin/sh
+case "$1 $2" in
+  'workspace list') printf 'default\000%s\000' "$PWD" ;;
+  'workspace add') echo ready > started; read -r release < release; for dest do :; done; /bin/mkdir "$dest" ;;
+  'log --ignore-working-copy') printf '%040d' 1 ;;
+  *) exit 1 ;;
+esac
+"#).expect("fixture jj");
+        std::fs::set_permissions(root.join("jj"), std::fs::Permissions::from_mode(0o755))
+            .expect("fixture executable");
+        let options = AgentOptions {
+            executable: root.join("unused"),
+            bundle: root.clone(),
+            database: root.join("state.db"),
+            home: root.clone(),
+            runtime_directory: root.clone(),
+            state_directory: root.clone(),
+            path: root.display().to_string(),
+        };
+        let models = isolated_models(&root, &options).await;
+        let (registry, task) = WorkspaceRegistry::spawn(options, models.service.clone())
+            .await
+            .expect("registry");
+        let request = CreateWorkspaceRequest {
+            workspace_id: Uuid::new_v4().to_string(),
+            source: Some(Source::WorktreeFrom(root.display().to_string())),
+            ..Default::default()
+        };
+        let (reply, created) = oneshot::channel();
+        registry
+            .submit(Command::Create(request.clone(), reply))
+            .expect("submit");
+        assert_eq!(
+            tokio::fs::read_to_string(root.join("started"))
+                .await
+                .expect("checkout started"),
+            "ready\n"
+        );
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(121)).await;
+        tokio::time::resume();
+        drop(created); // The first connection was lost during checkout.
+        let (reply, mut reconnected) = oneshot::channel();
+        registry
+            .submit(Command::Create(request.clone(), reply))
+            .expect("reconnect");
+        let snapshot = registry
+            .snapshot(WatchWorkspacesRequest::default())
+            .await
+            .expect("catalog responds");
+        let [pending] = snapshot.workspaces.as_slice() else {
+            panic!("expected one reservation")
+        };
+        assert_matches!(
+            reconnected.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        assert_eq!(pending.state(), WorkspaceState::Provisioning);
+        assert_matches!(registry.close(pending.id.clone()).await, Err(e) if e.code() == tonic::Code::FailedPrecondition);
+        assert_matches!(registry.stop_if_idle().await, Err(e) if e.code() == tonic::Code::FailedPrecondition);
+        tokio::fs::write(root.join("release"), "finish\n")
+            .await
+            .expect("release checkout");
+        let workspace = reconnected.await.expect("reply").expect("worktree");
+        assert_eq!(workspace.state(), WorkspaceState::Available);
+        assert_eq!(workspace.session_id, pending.session_id);
+        assert_eq!(registry.create(request).await.expect("retry"), workspace);
         registry.shutdown();
         task.await.expect("shutdown");
         models.close().await;

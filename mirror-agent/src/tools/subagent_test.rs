@@ -21,8 +21,8 @@ use crate::providers::ModelApi;
 use crate::system_prompt::EnvironmentInfo;
 use crate::task_manager::TaskEvent;
 use crate::task_manager::TaskManager;
-use crate::tools::web_test_server::TestResponse;
-use crate::tools::web_test_server::TestServer;
+use crate::tools::web::web_test_server::TestResponse;
+use crate::tools::web::web_test_server::TestServer;
 use crate::AgentApprovalMode;
 
 #[test]
@@ -157,7 +157,7 @@ async fn detached_subagent_checks_authority_before_its_next_model_request() {
     let manager = tokio::spawn(manager.run());
     let runner = tokio::spawn(runner);
     let context = ExecutionContext::new(
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         None,
         tasks.clone(),
         None,
@@ -181,7 +181,7 @@ async fn detached_subagent_checks_authority_before_its_next_model_request() {
     // The default exception limit allows four retries with 10 seconds of backoff.
     let result = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if let TaskEvent::Finished(_, result) = events.recv().await.expect("task event") {
+            if let TaskEvent::Finished(_, result, _) = events.recv().await.expect("task event") {
                 break result;
             }
         }
@@ -322,7 +322,7 @@ async fn check_subagent_approval(approved: bool) {
         .expect("resolve approval");
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let TaskEvent::Finished(_, result) = events.recv().await.expect("task event") {
+            if let TaskEvent::Finished(_, result, _) = events.recv().await.expect("task event") {
                 break result;
             }
         }
@@ -372,7 +372,7 @@ async fn subagent_discovers_instructions_through_the_workspace_path_it_was_given
     let manager = tokio::spawn(manager.run());
     let runner = tokio::spawn(runner);
     let context = ExecutionContext::new(
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         None,
         tasks.clone(),
         None,
@@ -529,7 +529,7 @@ async fn remote_subagent_and_grandchild_retain_target_and_exclude_host_context()
     let manager = tokio::spawn(manager.run());
     let runner = tokio::spawn(runner);
     let context = ExecutionContext::new(
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         None,
         tasks.clone(),
         None,
@@ -551,7 +551,7 @@ async fn remote_subagent_and_grandchild_retain_target_and_exclude_host_context()
     assert!(started.success, "{started:?}");
     let result = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if let TaskEvent::Finished(_, result) = events.recv().await.expect("task event") {
+            if let TaskEvent::Finished(_, result, _) = events.recv().await.expect("task event") {
                 break result;
             }
         }
@@ -620,7 +620,7 @@ fn remote_executor_rejects_unsupported_grandchild_tools_up_front() {
         .expect("subagent")
     };
     let grandchild = subagent(vec![Arc::new(
-        crate::tools::web_test_server::LocalOnlyTool(workspace.path().join("file")),
+        crate::tools::web::web_test_server::LocalOnlyTool(workspace.path().join("file")),
     )]);
     let child = subagent(vec![Arc::new(grandchild)]);
     let error = RemoteToolExecutor::new(

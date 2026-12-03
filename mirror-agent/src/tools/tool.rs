@@ -1,5 +1,3 @@
-//! Typed tool execution primitives.
-
 use std::future::Future;
 
 use serde::de::DeserializeOwned;
@@ -11,42 +9,35 @@ use thiserror::Error;
 use crate::tools::ToolOutput;
 use crate::ExecutionContext;
 
-/// A tool with typed JSON arguments and asynchronous execution.
 pub trait Tool: Send + Sync {
     type Args: DeserializeOwned + Serialize + Send;
 
-    /// The model-facing tool name.
     fn name(&self) -> &str;
 
-    /// A natural-language description of what the tool does.
     fn description(&self) -> &str;
 
-    /// The JSON Schema used to validate model-generated arguments.
     fn parameters(&self) -> Map<String, Value>;
 
-    /// Whether calls require human approval.
     fn needs_approval(&self) -> bool {
         false
+    }
+
+    fn call_needs_approval(&self, _args: &Self::Args) -> bool {
+        self.needs_approval()
     }
 
     fn always_asks(&self) -> bool {
         false
     }
 
-    /// Whether this tool and its descendants support remote execution.
     fn supports_remote(&self) -> bool {
         false
     }
 
-    /// Whether calls may run at the same time as other concurrency-safe calls.
-    ///
-    /// Return true only when a call changes nothing that another call could
-    /// observe. Other calls run alone, after every earlier call in the batch.
     fn is_concurrency_safe(&self) -> bool {
         false
     }
 
-    /// Execute remotely; unsupported tools fail without touching the host workspace.
     fn run_remote(
         &self,
         _args: Self::Args,
@@ -61,7 +52,6 @@ pub trait Tool: Send + Sync {
         }
     }
 
-    /// Execute one validated call.
     fn run(
         &self,
         args: Self::Args,
@@ -69,7 +59,6 @@ pub trait Tool: Send + Sync {
     ) -> impl Future<Output = Result<ToolOutput, ToolError>> + Send;
 }
 
-/// A typed failure produced while validating or running a tool.
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ToolError {

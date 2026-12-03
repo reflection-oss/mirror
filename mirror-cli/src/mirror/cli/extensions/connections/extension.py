@@ -775,12 +775,18 @@ class ConnectionsExtension(extension.Extension[None, _Effect, None]):
     gateway = _gateway(context)
     if not required or gateway is None:
       return True
-    server = await _server(gateway)
-    if server is None:
+    try:
+      server = await server_connections.load(gateway)
+    except server_connections.ERRORS as error:
+      reason = (
+        error.code().name
+        if isinstance(error, grpc.aio.AioRpcError)
+        else type(error).__name__
+      )
       context.dispatch(
         actions.ShowText(
-          'Could not check connections on the Mirror server; '
-          'try /remote again.',
+          f'Remote session not started: checking required connections failed ({reason}). '
+          'Check the endpoint and your connection, then run /remote again.',
           style='ui.error',
         )
       )

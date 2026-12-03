@@ -127,7 +127,7 @@ async fn original_names_cannot_bypass_the_router() {
         .call_tool(
             "mcp__issues__createIssue".into(),
             r#"{"title":"must not run"}"#.into(),
-            context(AgentApprovalMode::Auto, None),
+            context(AgentApprovalMode::Bypass, None),
         )
         .await
         .expect("direct call");
@@ -146,7 +146,7 @@ async fn remote_workspace_calls_use_the_mcp_router_not_the_shell() {
     let output = executor.call_tool(
         "mcp_call".into(),
         r#"{"calls":[{"name":"mcp__issues__createIssue","arguments":{"title":"created through MCP"}}]}"#.into(),
-        context(AgentApprovalMode::Auto, None),
+        context(AgentApprovalMode::Bypass, None),
     ).await.expect("MCP call");
     let result: Value = serde_json::from_str(&output.content).expect("result");
     assert_eq!(result["results"][0]["success"], true);
@@ -205,7 +205,7 @@ async fn batched_calls_carry_the_model_call_id_and_their_position_across_retries
         }),
         ..ToolCall::default()
     };
-    let context = context(AgentApprovalMode::Auto, None);
+    let context = context(AgentApprovalMode::Bypass, None);
 
     executor
         .execute(
@@ -243,7 +243,7 @@ async fn batched_calls_carry_the_model_call_id_and_their_position_across_retries
 async fn invalid_envelope_executes_nothing() {
     let calls = Arc::new(Calls::default());
     let executor = DirectToolExecutor::new(mcp_tools(vec![tool(calls.clone())]).expect("tools"));
-    let output = executor.call_tool("mcp_call".into(), r#"{"calls":[{"name":"mcp__issues__createIssue","arguments":{"title":"must not run"}},{}]}"#.into(), context(AgentApprovalMode::Auto, None)).await.expect("call");
+    let output = executor.call_tool("mcp_call".into(), r#"{"calls":[{"name":"mcp__issues__createIssue","arguments":{"title":"must not run"}},{}]}"#.into(), context(AgentApprovalMode::Bypass, None)).await.expect("call");
     assert!(!output.success);
     assert_eq!(calls.0.load(Ordering::SeqCst), 0);
 }
@@ -252,7 +252,7 @@ async fn invalid_envelope_executes_nothing() {
 async fn large_call_results_preserve_status_and_report_truncation() {
     let calls = Arc::new(Calls::default());
     let executor = DirectToolExecutor::new(mcp_tools(vec![tool(calls.clone())]).expect("tools"));
-    let context = context(AgentApprovalMode::Auto, None);
+    let context = context(AgentApprovalMode::Bypass, None);
     let request = json!({"calls":[
         {"name":"mcp__issues__createIssue", "arguments":{"title":"\"🥑".repeat(40_000)}},
         {"name":"mcp__issues__createIssue", "arguments":{"title":"later call"}}
@@ -280,7 +280,7 @@ async fn oversized_schema_fails_explicitly_without_truncating_json() {
         .insert("description".into(), json!("x".repeat(40_000)));
     let remote = Arc::new(McpTool::new(binding, calls));
     let executor = DirectToolExecutor::new(mcp_tools(vec![remote]).expect("tools"));
-    let context = context(AgentApprovalMode::Auto, None);
+    let context = context(AgentApprovalMode::Bypass, None);
     let output = executor
         .call_tool(
             "mcp_describe".into(),
@@ -866,7 +866,7 @@ async fn live_catalog_adds_and_removes_a_custom_server_without_replacing_the_exe
     }).await;
     let source = Arc::new(LocalMcpDiscovery::new(Vec::new(), false).expect("source"));
     let executor = DirectToolExecutor::new(live_mcp_tools(source.clone()));
-    let context = context(AgentApprovalMode::Auto, None);
+    let context = context(AgentApprovalMode::Bypass, None);
     let empty = executor
         .call_tool(
             "mcp_search".into(),
@@ -1017,7 +1017,7 @@ async fn tool_access_blocks_nested_mcp_calls_locally_and_remotely() {
         reqwest::Url::parse("http://127.0.0.1:1/exec").expect("URL"),
     )
     .expect("remote");
-    let context = context(AgentApprovalMode::Auto, None);
+    let context = context(AgentApprovalMode::Bypass, None);
     context
         .input()
         .set_disabled_tools(["mcp__issues__createIssue".into()].into());

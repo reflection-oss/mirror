@@ -44,17 +44,27 @@ impl Remote {
     /// Snapshot only instruction files on this host; never forward frontend configuration.
     pub async fn snapshot_context(home: &Path) -> Result<PersonalContext, Status> {
         let directory = home.join(".mirror");
-        let personal_instructions = tokio::task::spawn_blocking(move || {
-            mirror_agent::system_prompt::load_global_instructions(&directory)
+        tokio::task::spawn_blocking(move || {
+            let personal_instructions = mirror_agent::system_prompt::load_global_instructions(
+                &directory,
+            )
+            .map_err(|_| {
+                Status::failed_precondition("Cannot load ~/.mirror instructions (maximum 64 KiB).")
+            })?;
+            let skills =
+                mirror_agent::system_prompt::personal_skill_snapshot(&directory.join("skills"))
+                    .map_err(|error| {
+                        Status::failed_precondition(format!(
+                            "Cannot load ~/.mirror/skills: {error}"
+                        ))
+                    })?;
+            Ok(PersonalContext {
+                personal_instructions,
+                skills,
+            })
         })
         .await
-        .map_err(|_| Status::internal("instruction discovery failed"))?
-        .map_err(|_| {
-            Status::failed_precondition("Cannot load ~/.mirror instructions (maximum 64 KiB).")
-        })?;
-        Ok(PersonalContext {
-            personal_instructions,
-        })
+        .map_err(|_| Status::internal("personal context discovery failed"))?
     }
 }
 
@@ -188,6 +198,21 @@ impl Workspace for Remote {
                 Err(_) => Err(Status::failed_precondition("remote process failed")),
             }
         }))
+    }
+
+    async fn terminal(
+        &self,
+        size: mirror_protocol::daemon::TerminalSize,
+        input: super::TerminalInput,
+        output: &super::TerminalOutput,
+        lease: &mut crate::ExecutionLease,
+    ) -> Result<(), Status> {
+        let client = SandboxdClient::new(self.channel.clone())
+            .max_encoding_message_size(MAX_MESSAGE_BYTES)
+            .max_decoding_message_size(MAX_MESSAGE_BYTES);
+        super::guest_terminal::run(client, self.metadata.clone(), size, input, output, lease)
+            .await
+            .map_err(super::guest_terminal::status)
     }
 
     async fn stop(&self) -> Result<(), Status> {

@@ -43,10 +43,14 @@ def test_daemon_restart_requires_confirmation_and_defaults_to_cancel() -> None:
   current = dataclasses.replace(
     _state(worktree_supervised=True), activity=state.ActivityState(busy=True)
   )
-  opened, emitted = reducer.reduce(current, actions.RestartDaemon())
+  opened, emitted = reducer.reduce(
+    current, actions.RestartDaemon(reason='Daemon mismatch')
+  )
   assert emitted == (_effects.SyncSelectorInput(True, ''),)
   picker = opened.selector.selector
   assert picker is not None
+  assert isinstance(picker.header, str)
+  assert picker.header.startswith('Daemon mismatch\n\n')
   assert opened.selector.selected_choice() == selection.Choice(
     'cancel', 'Cancel'
   )

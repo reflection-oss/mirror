@@ -3,6 +3,7 @@ mod checkpoints;
 pub mod compaction;
 mod execution_context;
 mod fallback_roots;
+pub mod goal;
 pub mod hooks;
 mod host_tool;
 mod inbox;
@@ -21,9 +22,12 @@ pub mod rpc;
 mod store;
 pub mod system_prompt;
 mod task_manager;
+#[cfg(test)]
+mod test_tracing;
 mod tool_access;
 pub mod tool_executors;
 pub mod tools;
+mod turn_trace;
 pub mod web;
 mod workspace;
 mod worktree_command;
@@ -46,5 +50,6 @@ pub use task_manager::{
     TaskResolution, TaskStatus as RuntimeTaskStatus,
 };
 pub use tool_access::*;
+pub use turn_trace::record_current_turn;
 pub use workspace::*;
 pub use worktree_command::*;

@@ -70,6 +70,7 @@ def ensure_consent(
   *,
   path: pathlib.Path | None = None,
   confirm: Callable[[str], bool] = _confirm,
+  server_inference: bool = False,
 ) -> None:
   """Require explicit acknowledgment once per user and once per resolved directory."""
   settings = config.Config(
@@ -84,6 +85,11 @@ def ensure_consent(
     notices.append(f'Trust directory {str(directory)!r}?\n\n{FOLDER_WARNING}')
   if not notices:
     return
+  if server_inference:
+    notices.append(
+      'Mirror sends model requests to the Mirror server. Tools run on the '
+      'execution host. No provider API key is needed.'
+    )
   if not confirm('\n\n'.join(notices)):
     raise SystemExit('mirror: canceled; no agent was started.')
 

@@ -156,9 +156,13 @@ def test_suspend_restores_terminal_and_fg_preserves_prompt(
     assert b'\x1b[?2004l' in stopped
     assert termios.tcgetattr(slave) == original
     child, worker = (tmp_path / 'children').read_text().split()
-    assert 'T' in subprocess.check_output(
+    # Bash waits for the job leader, not for its children to enter the stopped state.
+    deadline = time.monotonic() + 5
+    while 'T' not in subprocess.check_output(
       ['ps', '-o', 'stat=', '-p', child], text=True
-    )
+    ):
+      assert time.monotonic() < deadline, 'Foreground child did not stop'
+      time.sleep(0.02)
     assert 'T' not in subprocess.check_output(
       ['ps', '-o', 'stat=', '-p', worker], text=True
     )

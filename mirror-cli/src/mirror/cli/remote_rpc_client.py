@@ -45,9 +45,13 @@ class _MirrorRPCStub(_SessionStub, Protocol):
 
 
 class _MirrorRuntimeStub(Protocol):
-  def EscalateSession(  # noqa: N802, generated RPC name
-    self, request: mirror_pb2.EscalateSessionRequest
-  ) -> Awaitable[mirror_pb2.EscalateSessionResponse]: ...
+  def GrantOnBehalf(  # noqa: N802, generated RPC name
+    self, request: mirror_pb2.GrantOnBehalfRequest
+  ) -> Awaitable[mirror_pb2.GrantOnBehalfResponse]: ...
+
+  def RevokeOnBehalf(  # noqa: N802, generated RPC name
+    self, request: mirror_pb2.RevokeOnBehalfRequest
+  ) -> Awaitable[mirror_pb2.RevokeOnBehalfResponse]: ...
 
 
 _interceptors: list[grpc.aio.ClientInterceptor] = []
@@ -261,23 +265,43 @@ async def start_remote_session(
     return response.root_session_id
 
 
-ESCALATION_NOTICE = (
-  'Session escalated; it can use your write access until the session ends.'
+ON_BEHALF_GRANTED_NOTICE = (
+  'This session can act on your behalf until it ends. /act-for-me off stops it.'
 )
+ON_BEHALF_REVOKED_NOTICE = 'This session no longer acts on your behalf.'
 
 
-async def escalate_remote_session(
+async def grant_on_behalf(
   endpoint: str, session_id: str, *, secure: bool = True
 ) -> None:
-  """Escalate an owned session as the caller for the rest of the session."""
+  """Let an owned session act on the caller's behalf until it ends."""
   transport = Transport(endpoint, secure=secure)
   try:
     connection = await transport.connect()
     stub = cast(
       _MirrorRuntimeStub, mirror_pb2_grpc.MirrorRuntimeStub(connection.channel)
     )
-    await stub.EscalateSession(
-      mirror_pb2.EscalateSessionRequest(session_id=session_id, escalated=True)
+    await stub.GrantOnBehalf(
+      mirror_pb2.GrantOnBehalfRequest(
+        session_id=session_id, scope=mirror_pb2.OnBehalfScope()
+      )
+    )
+  finally:
+    await transport.close()
+
+
+async def revoke_on_behalf(
+  endpoint: str, session_id: str, *, secure: bool = True
+) -> None:
+  """Stop an owned session from acting on the caller's behalf."""
+  transport = Transport(endpoint, secure=secure)
+  try:
+    connection = await transport.connect()
+    stub = cast(
+      _MirrorRuntimeStub, mirror_pb2_grpc.MirrorRuntimeStub(connection.channel)
+    )
+    await stub.RevokeOnBehalf(
+      mirror_pb2.RevokeOnBehalfRequest(session_id=session_id)
     )
   finally:
     await transport.close()

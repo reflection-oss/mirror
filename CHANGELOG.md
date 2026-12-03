@@ -2,6 +2,58 @@
 
 CLI releases use `reflection-mirror-vX.Y.Z`; agent releases use `mirror-agent-vX.Y.Z`.
 
+## [reflection-mirror-v0.1.4]
+
+### Changed
+
+- `auto` approval mode (`--approval-mode auto`) now checks tool calls with a
+  safety classifier instead of skipping all approvals. Provably read-only Bash
+  commands run without asking; repeated blocks or classifier errors fall back
+  to human approval. Use `--approval-mode bypass` to run without checks.
+- The activity line now distinguishes between waiting for a response,
+  reasoning, and generating output.
+- Idle disconnected workers retire automatically, and the daemon no longer caps
+  resident sessions.
+
+### Added
+
+- Queue follow-up messages behind a running turn with `Alt+Enter` so they wait
+  until the turn finishes instead of steering mid-turn.
+- `/goal <objective>` in interactive sessions to run toward a bounded goal,
+  with `/goal pause`, `/goal resume`, and `/goal clear`.
+- Dynamic Codex model discovery in the CLI, replacing the static list.
+- Extension support in ACP via `--extension` for explicitly approved
+  extensions, and `mirror acp --remote` to run ACP sessions on a remote server.
+- OSC 7501 program status reporting for supported terminals (state changes
+  only, no conversation content).
+- Shared extension consent across Git worktrees of the same repository, while
+  preserving per-worktree disablement.
+- Outdated-daemon detection that prompts to restart with `/daemon-restart` on
+  version mismatch.
+
+### Fixed
+
+- Pasting text starting with a block comment (`/**`) or an existing root path
+  (such as `/tmp ...`) now submits as prompt text instead of failing as an
+  unknown slash command.
+- Terminal hyperlinks (OSC 8) no longer leak into adjacent text.
+- Unexpected session metadata replies no longer abort CLI attachment, and
+  transient attachment failures retry safely.
+- SSH sessions stay responsive during slow worktree creation and preserve
+  drafts on timeout.
+- Session TLS HTTP clients initialize off async runtime threads.
+
+### Contributors
+
+- @akseljoonas
+- @bigblueboo
+- @germtb
+- @iaroslav-reflection
+- @jnations-reflection
+- @nschank
+- @rmanjani
+- @sndrws
+
 ## [reflection-mirror-v0.1.3]
 
 ### Changed

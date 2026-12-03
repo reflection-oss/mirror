@@ -42,7 +42,7 @@ use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 
-use crate::mcp::{LocalMcpConnection, LocalMcpDiscovery};
+use crate::mcp::{LocalHarnessFeedback, LocalMcpConnection, LocalMcpDiscovery};
 use crate::web::WebProviderConfig;
 use crate::AgentApprovalMode;
 use crate::AgentEvent;
@@ -68,6 +68,9 @@ enum SessionInput {
     CancelTask {
         task_id: String,
     },
+    WithdrawInput {
+        message_id: String,
+    },
     HitlResponse {
         call_id: String,
         approved: bool,
@@ -85,6 +88,7 @@ enum SessionInput {
         enabled: bool,
     },
     DetachTools,
+    BackgroundTask(String),
     SetApprovalMode(AgentApprovalMode),
     SetInferenceConfig(InferenceConfig),
     SetWebProvider(WebProviderConfig),
@@ -228,6 +232,11 @@ impl agent_rpc_server::AgentRpc for AgentRpc {
 }
 
 pub trait SessionSource: Send + Sync {
+    /// The platform span for handling this client message, including actor admission.
+    fn input_span(&self, _message: &ClientMessage) -> tracing::Span {
+        tracing::Span::none()
+    }
+
     fn set_mcp_connections(
         &self,
         _connections: mirror_protocol::McpConnections,
@@ -269,6 +278,8 @@ impl SessionSource for AgentRpc {
         let connections = connections
             .connections
             .into_iter()
+            // Native reporting is fixed at worker startup. Refresh ordinary providers only.
+            .filter(|connection| !LocalHarnessFeedback::is_declaration(connection))
             .map(LocalMcpConnection::from_protocol)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
@@ -453,7 +464,7 @@ impl SessionState {
     async fn restore_settings(&self, service: &ReactAgentServiceHandle) -> Result<(), Status> {
         if let Some(mode) = self.approval_mode {
             service
-                .set_approval_mode(mode)
+                .restore_approval_mode(mode)
                 .await
                 .map_err(service_status)?;
         }
@@ -656,9 +667,11 @@ impl SessionInput {
             | Self::Compact => AcquireIntent::Execute,
             Self::Interrupt
             | Self::CancelTask { .. }
+            | Self::WithdrawInput { .. }
             | Self::HitlResponse { .. }
             | Self::RespondToHostTool { .. }
             | Self::InspectTools
+            | Self::BackgroundTask(_)
             | Self::DetachTools => AcquireIntent::Observe,
         }
     }
@@ -684,7 +697,10 @@ async fn run_session<Requests>(
             step = state.next_step() => step,
         };
         let outputs = match step {
-            Step::Request(request) => state.handle(request, &responses).await,
+            Step::Request(request) => {
+                let span = state.source.input_span(&request);
+                tracing::Instrument::instrument(state.handle(request, &responses), span).await
+            }
             Step::Event(ReactServiceEvent::InputRejected { message_id })
                 if state.remembers(&message_id) =>
             {
@@ -818,6 +834,25 @@ async fn handle_request(
             true
         }
         SessionInput::CancelTask { task_id } => accepted(service.cancel_task(task_id).await)?,
+        SessionInput::WithdrawInput {
+            message_id: withdrawn,
+        } => match service.withdraw(withdrawn.clone()).await {
+            Ok(true) => {
+                // The identity is free again: sending it anew is a new input.
+                previous_inputs.remove(&withdrawn);
+                true
+            }
+            // A turn has taken it.
+            Ok(false) => false,
+            Err(ReactServiceError::Closed) => return Err(ServiceClosed),
+            Err(error) => {
+                return Ok(vec![nack_output(
+                    message_id,
+                    SessionNackReason::InvalidRequest,
+                    error.to_string(),
+                )])
+            }
+        },
         SessionInput::HitlResponse {
             call_id,
             approved,
@@ -866,10 +901,20 @@ async fn handle_request(
                 }
             }
         }
-        SessionInput::DetachTools => accepted(service.detach_tools().await.map(|_| true))?,
-        SessionInput::SetApprovalMode(mode) => {
-            accepted(service.set_approval_mode(mode).await.map(|()| true))?
+        SessionInput::DetachTools => accepted(service.detach_tools(None).await.map(|_| true))?,
+        SessionInput::BackgroundTask(id) => {
+            accepted(service.detach_tools(Some(id)).await.map(|count| count != 0))?
         }
+        SessionInput::SetApprovalMode(mode) => match service.set_approval_mode(mode).await {
+            Err(error @ ReactServiceError::ApprovalModeUnavailable(_)) => {
+                return Ok(vec![nack_output(
+                    message_id,
+                    SessionNackReason::InvalidRequest,
+                    error.to_string(),
+                )])
+            }
+            result => accepted(result.map(|()| true))?,
+        },
         SessionInput::SetWebProvider(provider) => {
             accepted(service.set_web_provider(provider).await.map(|()| true))?
         }
@@ -966,6 +1011,9 @@ fn session_request(request: ClientMessage) -> Result<SessionRequest, InvalidClie
         Some(client_message::Payload::CancelTask(cancel)) => SessionInput::CancelTask {
             task_id: cancel.task_id,
         },
+        Some(client_message::Payload::WithdrawInput(withdraw)) => SessionInput::WithdrawInput {
+            message_id: withdraw.message_id,
+        },
         Some(client_message::Payload::HitlResponse(response)) => {
             let source = match ApprovalSource::try_from(response.source) {
                 Ok(
@@ -1016,6 +1064,9 @@ fn session_request(request: ClientMessage) -> Result<SessionRequest, InvalidClie
             enabled: change.enabled,
         },
         Some(client_message::Payload::DetachTools(_)) => SessionInput::DetachTools,
+        Some(client_message::Payload::BackgroundTask(task)) => {
+            SessionInput::BackgroundTask(task.task_id)
+        }
         Some(client_message::Payload::SetApprovalMode(mode)) => {
             match ApprovalMode::try_from(mode.mode) {
                 Ok(ApprovalMode::Auto) => SessionInput::SetApprovalMode(AgentApprovalMode::Auto),
@@ -1240,6 +1291,7 @@ fn redact_child_entry(entry: &mut AgentMessage) {
         Some(agent_message::Payload::ContextWindow(window)) => {
             window.system_prompt.clear();
             window.metadata = None;
+            window.refreshed_context = None;
             window.system_prompt_report = None;
             if let Some(compaction) = &mut window.compaction {
                 compaction.inference = None;
@@ -1267,6 +1319,8 @@ impl From<TaskInfo> for TaskUpdate {
             started_at: Some(info.started_at.into()),
             ended_at: info.ended_at.map(Into::into),
             detached: info.detached,
+            supports_background_task: true,
+            call_id: info.call_id,
             messages: Vec::new(),
         }
     }
@@ -1289,6 +1343,7 @@ pub fn startup_responses(event: ReactServiceEvent) -> Vec<SessionMessage> {
         };
         window.system_prompt.clear();
         window.metadata = None;
+        window.refreshed_context = None;
         window.compaction = None;
         true
     });
@@ -1313,7 +1368,9 @@ fn agent_event_responses(event: AgentEvent) -> Vec<SessionMessage> {
         AgentEvent::StreamToolCall(value) => runtime_delta::Payload::StreamToolCall(value),
         AgentEvent::StreamUsage(value) => runtime_delta::Payload::StreamUsage(value),
         AgentEvent::StreamAborted => runtime_delta::Payload::StreamAborted(()),
-        AgentEvent::CompactionStarted => runtime_delta::Payload::CompactionStarted(()),
+        AgentEvent::CompactionStarted => {
+            runtime_delta::Payload::CompactionStarted(Default::default())
+        }
         AgentEvent::ContextUsage(value) => runtime_delta::Payload::ContextUsage(value),
     };
     vec![runtime_response(payload)]

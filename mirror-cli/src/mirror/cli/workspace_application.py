@@ -101,7 +101,7 @@ class WorkspaceApplication(application.Application[str | None]):
 
   background_error_handler: Callable[[str], None] | None = None
   _background_error_reported = False
-  _background_error_pending = False
+  _background_error_pending: str | None = None
   _render_failed = False
 
   refresh_key: Callable[[], object | None] | None = None
@@ -121,6 +121,8 @@ class WorkspaceApplication(application.Application[str | None]):
   _scroll_burst: scroll_burst.ScrollBurst | None = None
   _frame_pacer: frame_pacing.FramePacer | None = None
   _terminal_title: str | None = None
+  program_status: Callable[[], terminal.ProgramStatus] | None = None
+  _last_program_status: terminal.ProgramStatus | None = None
   resize_handler: Callable[[], None] | None = None
   scroll_handler: (
     Callable[[mouse_events.MouseEvent], key_bindings.NotImplementedOrNone]
@@ -194,7 +196,7 @@ class WorkspaceApplication(application.Application[str | None]):
     slow_callback_duration: float = 0.5,
   ) -> str | None:
     self._background_error_reported = False
-    self._background_error_pending = False
+    self._background_error_pending = None
     self._render_failed = False
     async with contextlib.AsyncExitStack() as stack:
       if self.full_screen and isinstance(self.output, vt100.Vt100_Output):
@@ -202,11 +204,23 @@ class WorkspaceApplication(application.Application[str | None]):
           prompt_application.attach(self, on_event=self._native_event)
         )
       stack.enter_context(extended_keys.reporting(self.output, os.environ))
+      self.before_render += self._report_view_status
       try:
         return await super().run_async(
           pre_run, set_exception_handler, handle_sigint, slow_callback_duration
         )
+      except Exception:
+        self._set_program_status(terminal.ProgramStatus.ERROR)
+        raise
       finally:
+        self.before_render -= self._report_view_status
+        if self._last_program_status not in (
+          None,
+          terminal.ProgramStatus.DONE,
+          terminal.ProgramStatus.ERROR,
+        ):
+          self._set_program_status(terminal.ProgramStatus.IDLE)
+        self._last_program_status = None
         self._clipboard_pending = None
         self.finish_scroll_burst()
         if self._terminal_title is not None:
@@ -238,7 +252,17 @@ class WorkspaceApplication(application.Application[str | None]):
     logging.getLogger(__name__).error(
       'Background event loop failure', exc_info=error
     )
-    self._background_error_pending = not self._background_error_reported
+    if self._background_error_reported or self._background_error_pending:
+      return
+    log = next(
+      (
+        handler.baseFilename
+        for handler in logging.getLogger().handlers
+        if isinstance(handler, logging.FileHandler)
+      ),
+      'the CLI log',
+    )
+    self._background_error_pending = f'Background operation failed ({type(error).__name__}). See {log} for the traceback.'
     self._show_background_error()
 
   def _show_background_error(self) -> None:
@@ -251,9 +275,30 @@ class WorkspaceApplication(application.Application[str | None]):
       else None
     )
     if handler is not None:
-      self._background_error_pending = False
+      message = self._background_error_pending
+      self._background_error_pending = None
       self._background_error_reported = True
-      handler('A background operation failed. See the CLI log for details.')
+      handler(message)
+
+  def _report_view_status(self, _: application.Application[str | None]) -> None:
+    view = self._selected_view or self
+    status = (
+      view.program_status if isinstance(view, WorkspaceApplication) else None
+    )
+    self._set_program_status(
+      status() if status else terminal.ProgramStatus.IDLE
+    )
+
+  def _set_program_status(self, status: terminal.ProgramStatus) -> None:
+    if (
+      status is self._last_program_status
+      or not isinstance(self.output, vt100.Vt100_Output)
+      or self.output.term == 'dumb'
+    ):
+      return
+    self.output.write_raw(f'\x1b]7501;state={status.value}:app=mirror\x1b\\')
+    self.output.flush()
+    self._last_program_status = status
 
   def set_workspace_title(
     self,

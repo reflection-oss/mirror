@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::{
     run_command_response::Event, run_command_result::Outcome, sandboxd_client::SandboxdClient,
-    CommandRpc, RunCommandStart, SandboxStream, SandboxStreamOutcome, SandboxTransportError,
-    SandboxdStream, COMMAND_CHUNK_BYTES,
+    CommandRpc, CommandStart, RunCommandStart, SandboxStream, SandboxStreamOutcome,
+    SandboxTransportError, SandboxdStream, COMMAND_CHUNK_BYTES,
 };
 
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -60,7 +60,10 @@ pub async fn run_command(
         let mut buffer = vec![0; COMMAND_CHUNK_BYTES];
         let count = stdin.read(&mut buffer).await.map_err(io_error)?;
         buffer.truncate(count);
-        Ok((count != 0).then_some((buffer, Some(stdin))))
+        Ok((count != 0).then_some((
+            crate::run_command_request::Input::Stdin(buffer),
+            Some(stdin),
+        )))
     });
     let mut captured = Vec::new();
     let output = futures_util::sink::unfold(
@@ -83,7 +86,7 @@ pub async fn run_command(
         },
     );
     let command = CommandRpc {
-        start: RunCommandStart {
+        start: CommandStart::Pipe(RunCommandStart {
             call_id: Uuid::new_v4().to_string(),
             command: request.command,
             workdir: request.workdir,
@@ -93,7 +96,7 @@ pub async fn run_command(
                     .as_millis(),
             )
             .unwrap_or(u64::MAX),
-        },
+        }),
         input: Box::pin(input),
         output: Box::pin(output),
         cancellation: Box::pin(&mut request.cancellation),

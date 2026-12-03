@@ -1,4 +1,5 @@
-//! Skills the user names with `$skill` in a message, injected as context.
+//! Skills the user names with `$skill`, or `/skill` as a message's first word, injected
+//! as context.
 
 use futures_util::future::BoxFuture;
 use mirror_protocol::agent_message;
@@ -14,11 +15,16 @@ use crate::system_prompt::Skill;
 /// Follows each user message with the full body of every skill it mentions.
 pub struct MentionedSkills {
     skills: Vec<Skill>,
+    pub(crate) active:
+        Option<tokio::sync::watch::Receiver<crate::system_prompt::ResolvedInstructions>>,
 }
 
 impl MentionedSkills {
     pub fn new(skills: Vec<Skill>) -> Self {
-        Self { skills }
+        Self {
+            skills,
+            active: None,
+        }
     }
 }
 
@@ -28,6 +34,10 @@ impl ContextHooks for MentionedSkills {
         _history: &'a [AgentMessage],
         input: &'a [AgentMessage],
     ) -> BoxFuture<'a, Vec<AgentMessage>> {
+        let active = self.active.as_ref().map(|r| r.borrow());
+        let skills = active
+            .as_ref()
+            .map_or(self.skills.as_slice(), |r| r.skills.as_slice());
         let mentioned = input
             .iter()
             .filter_map(|entry| match entry.chat_message() {
@@ -39,12 +49,12 @@ impl ContextHooks for MentionedSkills {
                     .trim()
                     .split_once(char::is_whitespace)
                     .unwrap_or((content.trim(), ""));
-                mentioned_skills(content, &self.skills)
+                mentioned_skills(content, skills)
                     .into_iter()
                     .map(move |skill| {
                         let mut skill = skill.clone();
-                        if skill.name.contains(':') && first.strip_prefix('$') == Some(&skill.name)
-                        {
+                        let invoked = first.strip_prefix('$').or_else(|| first.strip_prefix('/'));
+                        if skill.name.contains(':') && invoked == Some(&skill.name) {
                             skill.body = skill.body.replace("$ARGUMENTS", arguments.trim());
                         }
                         skill

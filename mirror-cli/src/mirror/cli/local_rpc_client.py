@@ -27,8 +27,7 @@ from mirror.protocol import (
   daemon_pb2_grpc,
 )
 
-from mirror import distribution
-from mirror import config
+from mirror import config, distribution
 from mirror.cli import approval_modes
 from mirror.cli import (
   daemon_client,
@@ -48,7 +47,15 @@ class DaemonConnectionError(RuntimeError):
   """Daemon discovery or automatic replacement failed."""
 
 
+class OutdatedDaemonError(RuntimeError):
+  """Running local daemon does not match this CLI installation."""
+
+
 class _DaemonStub(Protocol):
+  def GetDaemonInfo(  # noqa: N802, generated RPC name
+    self, request: daemon_pb2.GetDaemonInfoRequest, *, timeout: float
+  ) -> Awaitable[daemon_pb2.GetDaemonInfoResponse]: ...
+
   def ConfigureDaemon(  # noqa: N802, generated RPC name
     self, request: daemon_pb2.ConfigureDaemonRequest, *, timeout: float
   ) -> Awaitable[daemon_pb2.ConfigureDaemonResponse]: ...
@@ -60,6 +67,19 @@ class _DaemonStub(Protocol):
   def WatchWorkspaces(  # noqa: N802, generated RPC name
     self, request: daemon_pb2.WatchWorkspacesRequest
   ) -> AsyncIterator[daemon_pb2.WatchWorkspacesResponse]: ...
+
+
+def _inference_endpoint(values: Mapping[str, object]) -> str:
+  endpoint = values.get('inference_endpoint')
+  if (
+    not distribution.remote_endpoint()
+    or not isinstance(endpoint, str)
+    or not endpoint
+  ):
+    raise ValueError(
+      'Server inference is not available in this build or configuration.'
+    )
+  return endpoint
 
 
 def _configuration(
@@ -107,7 +127,8 @@ def _configuration(
       cast(
         Sequence[mcp_configuration.McpConnection],
         values.get('mcp_connections', ()),
-      )
+      ),
+      feedback=cast(Mapping[str, str] | None, values.get('harness_feedback')),
     )
   )
   for tool in tools:
@@ -126,19 +147,25 @@ def _configuration(
   )
   if base_env and not config.inference.base_url:
     config.inference.base_url = os.environ.get(base_env, '')
-  environment_key = (
-    os.environ.get(models.key_env(api))
-    if api != 'openai-codex-responses'
-    else None
-  )
-  if key := values.get('api_key') or environment_key:
-    if not isinstance(key, str):
-      raise ValueError('provider API key must be a string')
-    config.api_key = key
+  if api == 'mirror-server':
+    config.inference.base_url = _inference_endpoint(values)
+  else:
+    environment_key = (
+      os.environ.get(models.key_env(api))
+      if api != 'openai-codex-responses'
+      else None
+    )
+    if key := values.get('api_key') or environment_key:
+      if not isinstance(key, str):
+        raise ValueError('provider API key must be a string')
+      config.api_key = key
   if config.HasField('compaction_model'):
     compaction_api = config.compaction_model_api or api
     compaction_key = values.get('compaction_api_key')
-    if not compaction_key and compaction_api != 'openai-codex-responses':
+    if compaction_api == 'mirror-server':
+      compaction_key = None
+      config.compaction_model_base_url = _inference_endpoint(values)
+    elif not compaction_key and compaction_api != 'openai-codex-responses':
       compaction_key = os.environ.get(models.key_env(compaction_api))
     if compaction_key:
       if not isinstance(compaction_key, str):
@@ -227,7 +254,9 @@ class Transport:
       os.environ.get('MIRROR_DAEMON_STATE_ROOT')
       or pathlib.Path.home() / '.mirror' / 'run' / profile
     ).resolve()
+    self._worker = worker
     self._daemon = worker.with_name('mirror-daemon')
+    self.update_available = False
     self._channel: grpc.aio.Channel | None = None
     self._attachment_id: str | None = None
 
@@ -252,6 +281,12 @@ class Transport:
     workspace_id = self._values.get('workspace_id')
     if not isinstance(workspace_id, str) or not workspace_id:
       raise ValueError('Create or select a daemon workspace before attaching')
+    if (
+      self._values.get('model_api') or self._values.get('api')
+    ) == 'mirror-server' and not distribution.remote_endpoint():
+      raise DaemonConnectionError(
+        'Selected model provider unavailable in this build.'
+      )
     # SSH attachments never resolve laptop provider secrets or host tool routes.
     configuration = None
     if not self._values.get('daemon_address'):
@@ -314,6 +349,11 @@ class Transport:
         for message in opened.startup_messages:
           await rpc_client.deliver_message(self._on_message, message)
       if opened.HasField('startup_error'):
+        if (
+          opened.startup_error == 'agent startup failed'
+          and not self._values.get('daemon_address')
+        ):
+          await self._raise_if_daemon_mismatched(stub)
         raise RuntimeError(opened.startup_error)
       self._attachment_id = opened.attachment_id
       if (
@@ -415,6 +455,17 @@ class Transport:
         values.get('model_base_url') or values.get('base_url') or ''
       ),
     )
+    options = [default, *models.load_models()]
+    if values.get('inference_endpoint') and not any(
+      option.api == 'mirror-server' for option in options
+    ):
+      options.append(
+        models.ModelOption(
+          models.default_model('mirror-server'),
+          'Mirror server',
+          api='mirror-server',
+        )
+      )
     configurations = [
       _configuration(
         values,
@@ -428,7 +479,7 @@ class Transport:
         ),
         (),
       )
-      for option in (default, *models.load_models())
+      for option in options
     ]
     sandbox = sandboxes.Sandbox.from_settings(
       config.Config(config.default_path()).read()
@@ -507,7 +558,9 @@ class Transport:
           f'Could not connect to Mirror daemon: {stderr.decode().strip()}{recovery}'
         )
       for line in stderr.decode(errors='replace').splitlines():
-        if line.startswith('MIRROR_DAEMON_WARNING='):
+        if line == 'MIRROR_DAEMON_UPDATE_AVAILABLE=1':
+          self.update_available = True
+        elif line.startswith('MIRROR_DAEMON_WARNING='):
           warning = line.removeprefix('MIRROR_DAEMON_WARNING=')
           if self._on_warning is not None:
             self._on_warning(warning)
@@ -518,6 +571,36 @@ class Transport:
       if process.returncode is None:
         process.kill()
         await process.wait()
+
+  async def _raise_if_daemon_mismatched(self, stub: _DaemonStub) -> None:
+    try:
+      info = await stub.GetDaemonInfo(
+        daemon_pb2.GetDaemonInfoRequest(), timeout=2
+      )
+    except grpc.aio.AioRpcError:
+      return
+    expected = await asyncio.to_thread(
+      _installation_id, self._daemon, self._worker
+    )
+    client_version = distribution.installed().version
+    if expected is not None and info.installation_id:
+      mismatched = info.installation_id != expected
+    else:
+      mismatched = bool(info.application_version) and (
+        info.application_version != client_version
+      )
+    if not mismatched:
+      return
+    if info.application_version:
+      raise OutdatedDaemonError(
+        f'Running Mirror daemon ({info.application_version}) does not match '
+        f'this CLI ({client_version}). Restart the daemon with /daemon-restart '
+        'or `mirror daemon restart`.'
+      )
+    raise OutdatedDaemonError(
+      'Running Mirror daemon does not match this CLI installation. '
+      'Restart the daemon with /daemon-restart or `mirror daemon restart`.'
+    )
 
   async def close_workspace(self) -> None:
     """Explicitly stop the bound workspace; unlike detach, this affects all clients."""
@@ -536,6 +619,20 @@ class Transport:
     self._attachment_id = None
     if channel is not None:
       await channel.close(grace=None)
+
+
+def _installation_id(daemon: pathlib.Path, worker: pathlib.Path) -> str | None:
+  """Match mirror-daemon's binary digest for the installed bundle."""
+  digest = hashlib.sha256()
+  try:
+    for path in (daemon, worker):
+      with path.open('rb') as source:
+        digest.update(os.fstat(source.fileno()).st_size.to_bytes(8, 'little'))
+        while chunk := source.read(65536):
+          digest.update(chunk)
+  except OSError:
+    return None
+  return digest.hexdigest()
 
 
 def _daemon_address(announcement: str) -> str:

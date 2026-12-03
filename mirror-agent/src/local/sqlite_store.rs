@@ -122,28 +122,57 @@ impl SQLiteStore {
         transaction.commit().map_err(persistence)
     }
 
+    /// Read only the active model window as it stood at the named reply, without acquiring the writer lock.
+    pub fn context_through_entry(
+        database: &Path,
+        session_id: &str,
+        entry_id: &str,
+    ) -> Result<Vec<AgentMessage>, StoreError> {
+        let connection = sqlite_history::read_connection(database)?.ok_or_else(|| {
+            StoreError::SessionNotFound {
+                session_id: session_id.into(),
+            }
+        })?;
+        Self::load_context(&connection, session_id, true, None, Some(entry_id))
+            .map(|(entries, _)| entries)
+    }
+
     fn load_context(
-        &self,
+        connection: &Connection,
         session_id: &str,
         window_only: bool,
         page: Option<(u64, u32)>,
+        after_entry: Option<&str>,
     ) -> Result<(Vec<AgentMessage>, u64), StoreError> {
         validate_session_id(session_id)?;
         // Session deletion must not turn an existing history into an empty view
         // between the existence check and the lineage query.
-        let transaction = self
-            .connection
-            .unchecked_transaction()
-            .map_err(persistence)?;
+        let transaction = connection.unchecked_transaction().map_err(persistence)?;
         session_row(&transaction, session_id)?;
+        let end = if let Some(id) = after_entry {
+            transaction
+                .query_row(
+                    &format!("SELECT e.sequence {VIEW} AND e.entry_id = ?2"),
+                    params![session_id, id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(persistence)?
+                .ok_or_else(|| StoreError::EntryNotFound {
+                    session_id: session_id.into(),
+                    entry_id: id.into(),
+                })?
+        } else {
+            i64::MAX
+        };
         let start: i64 = if window_only {
             transaction.query_row(
                 "SELECT COALESCE(MAX((SELECT sequence FROM react_entry \
-                 WHERE session_id = l.value AND sequence <= f.value AND system_prompt_hash IS NOT NULL \
+                 WHERE session_id = l.value AND sequence <= MIN(f.value, ?2) AND system_prompt_hash IS NOT NULL \
                  ORDER BY sequence DESC LIMIT 1)), 0) \
                  FROM react_session s, json_each(s.lineage) l, json_each(s.fork_points) f \
-                 WHERE s.id = ? AND l.key = f.key",
-                [session_id], |row| row.get(0),
+                 WHERE s.id = ?1 AND l.key = f.key",
+                params![session_id, end], |row| row.get(0),
             ).map_err(persistence)?
         } else {
             0
@@ -166,11 +195,11 @@ impl SQLiteStore {
             .prepare(&format!(
                 "SELECT e.sequence, e.payload, \
                  (SELECT content FROM react_system_prompt WHERE hash = e.system_prompt_hash) \
-                 {VIEW} AND e.sequence >= ?2 ORDER BY e.sequence LIMIT ?3 OFFSET ?4"
+                 {VIEW} AND e.sequence BETWEEN ?2 AND ?5 ORDER BY e.sequence LIMIT ?3 OFFSET ?4"
             ))
             .map_err(persistence)?;
         let rows = statement
-            .query_map(params![session_id, start, limit, offset], |row| {
+            .query_map(params![session_id, start, limit, offset, end], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, Vec<u8>>(1)?,
@@ -212,7 +241,17 @@ impl SQLiteStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(persistence)?;
-        session_row(&transaction, session_id)?;
+        Self::append_entries(&transaction, session_id, head, entries)?;
+        transaction.commit().map_err(persistence)
+    }
+
+    fn append_entries(
+        transaction: &rusqlite::Transaction<'_>,
+        session_id: &str,
+        head: u64,
+        entries: &mut [AgentMessage],
+    ) -> Result<(), StoreError> {
+        session_row(transaction, session_id)?;
         let head = i64::try_from(head).map_err(|_| {
             StoreError::Persistence("entry head exceeds SQLite INTEGER".to_string())
         })?;
@@ -290,8 +329,7 @@ impl SQLiteStore {
                 .map_err(persistence)?;
         }
         drop(insert);
-        sqlite_history::append_summary(&transaction, session_id, entries)?;
-        transaction.commit().map_err(persistence)
+        sqlite_history::append_summary(transaction, session_id, entries)
     }
 
     pub fn fork(
@@ -306,11 +344,12 @@ impl SQLiteStore {
             at_entry_id,
             new_session,
             crate::ForkPoint::parse,
+            &mut [],
         )
     }
 
-    /// Share an immutable history prefix through a completed assistant response.
-    pub fn fork_after_response(
+    /// Share an immutable history prefix through the named entry.
+    pub fn fork_after_entry(
         database: &Path,
         source: &str,
         entry_id: &str,
@@ -321,7 +360,8 @@ impl SQLiteStore {
             source,
             entry_id,
             new_session,
-            crate::ForkPoint::after_response,
+            crate::ForkPoint::after_entry,
+            &mut [],
         )
         .map_err(|error| match error {
             StoreError::InvalidForkTarget { entry_id } => {
@@ -331,12 +371,31 @@ impl SQLiteStore {
         })
     }
 
+    /// Commit the fork lineage and snapshot history together, without enqueueing inputs.
+    pub fn fork_with_history(
+        database: &Path,
+        source: &str,
+        boundary: &str,
+        child: &str,
+        additions: &mut [AgentMessage],
+    ) -> Result<(), StoreError> {
+        Self::fork_at_entry(
+            database,
+            source,
+            boundary,
+            child,
+            crate::ForkPoint::after_entry,
+            additions,
+        )
+    }
+
     fn fork_at_entry(
         database: &Path,
         source: &str,
         at_entry_id: &str,
         new_session: &str,
         boundary: fn(&AgentMessage) -> Option<crate::ForkPoint>,
+        additions: &mut [AgentMessage],
     ) -> Result<(), StoreError> {
         validate_session_id(source)?;
         validate_session_id(new_session)?;
@@ -365,6 +424,14 @@ impl SQLiteStore {
             entry_id: at_entry_id.to_string(),
         })?;
         insert_fork(&transaction, lineage, point, new_session, &parent.workspace)?;
+        if !additions.is_empty() {
+            Self::append_entries(
+                &transaction,
+                new_session,
+                target.sequence.ok_or(StoreError::Stale)?,
+                additions,
+            )?;
+        }
         transaction.commit().map_err(persistence)
     }
 
@@ -483,8 +550,7 @@ impl Store for SQLiteStore {
         session_id: &'a str,
         full_history: bool,
     ) -> BoxFuture<'a, Result<Vec<AgentMessage>, StoreError>> {
-        let result = self
-            .load_context(session_id, !full_history, None)
+        let result = Self::load_context(&self.connection, session_id, !full_history, None, None)
             .map(|(entries, _)| entries);
         Box::pin(async move { result })
     }
@@ -495,7 +561,13 @@ impl Store for SQLiteStore {
         offset: u64,
         limit: u32,
     ) -> BoxFuture<'a, Result<(Vec<AgentMessage>, u64), StoreError>> {
-        let result = self.load_context(session_id, false, Some((offset, limit)));
+        let result = Self::load_context(
+            &self.connection,
+            session_id,
+            false,
+            Some((offset, limit)),
+            None,
+        );
         Box::pin(async move { result })
     }
 

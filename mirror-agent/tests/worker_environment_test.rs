@@ -9,13 +9,18 @@ use mirror_agent::agent_message;
 use mirror_agent::agent_rpc_client::AgentRpcClient;
 use mirror_agent::daemon::{AgentConfiguration, WebCredentials};
 use mirror_agent::mirror::agent_definition::ToolAllowlist;
-use mirror_agent::{ApprovalMode, GetMessagesRequest, InferenceConfig, WorkerStartup};
+use mirror_agent::{
+    client_message, session_message, ApprovalMode, ClientMessage, GetMessagesRequest,
+    InferenceConfig, McpConnection, McpConnectionConfig, McpConnections, WorkerStartup,
+};
 use prost::Message;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
 use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Endpoint;
 use tower::service_fn;
 
@@ -80,6 +85,80 @@ async fn worker_loads_context_without_an_environment_section_unless_asked() {
 }
 
 #[tokio::test]
+async fn worker_reports_home_and_repository_skills_but_none_outside_the_repository() {
+    let parent = tempfile::tempdir().expect("parent directory");
+    let repository = parent.path().join("repository");
+    let workspace = repository.join("package");
+    std::fs::create_dir_all(repository.join(".git")).expect("repository marker");
+    write_skill(&parent.path().join(".agents/skills/outside"), "outside");
+    write_skill(&repository.join(".agents/skills/repository"), "repository");
+    // `start_worker` makes the workspace HOME, which is the only place it reads
+    // `.mirror/skills` from.
+    write_skill(&workspace.join(".mirror/skills/personal"), "personal");
+
+    let (mut child, mut client) = start_worker(
+        &workspace,
+        AgentConfiguration::default(),
+        WebCredentials::default(),
+    )
+    .await;
+    let inventory = tool_inventory(&mut client).await;
+    child.kill().await.expect("stop worker");
+
+    assert_eq!(
+        inventory
+            .skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>(),
+        ["personal", "repository"]
+    );
+}
+
+fn write_skill(directory: &Path, name: &str) {
+    std::fs::create_dir_all(directory).expect("skill directory");
+    std::fs::write(
+        directory.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: The {name} skill.\n---\nBody."),
+    )
+    .expect("skill");
+}
+
+async fn tool_inventory(
+    client: &mut AgentRpcClient<tonic::transport::Channel>,
+) -> mirror_agent::ToolInventory {
+    let (requests, request_stream) = mpsc::channel(1);
+    requests
+        .send(ClientMessage {
+            session_id: "session".into(),
+            message_id: "inspect".into(),
+            payload: Some(client_message::Payload::InspectTools(())),
+            ..Default::default()
+        })
+        .await
+        .expect("request inventory");
+    let mut responses = client
+        .session(ReceiverStream::new(request_stream))
+        .await
+        .expect("open session")
+        .into_inner();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let message = responses
+                .message()
+                .await
+                .expect("read session")
+                .expect("session closed before reporting tools");
+            if let Some(session_message::Payload::ToolInventory(inventory)) = message.payload {
+                break inventory;
+            }
+        }
+    })
+    .await
+    .expect("inventory deadline")
+}
+
+#[tokio::test]
 async fn worker_omits_unconfigured_web_tools_by_default() {
     let workspace = tempfile::tempdir().expect("workspace");
     let context = initial_context(
@@ -121,6 +200,63 @@ async fn worker_skips_unconfigured_web_tools_in_an_allowlist() {
             .collect::<Vec<_>>(),
         ["bash"]
     );
+}
+
+#[tokio::test]
+async fn worker_offers_configured_feedback_independently_of_slack_and_mcp() {
+    let providers = McpConnections {
+        connections: vec![McpConnection {
+            name: "harness_feedback".into(),
+            config: Some(McpConnectionConfig {
+                url: Some("mirror-feedback-service://example/C1234".into()),
+                args: vec!["https://reports.example.com/api/harness-feedback".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for (config, expected) in [
+        (AgentConfiguration::default(), false),
+        (
+            AgentConfiguration {
+                mcp_connections: Some(providers.clone()),
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            AgentConfiguration {
+                mcp_connections: Some(providers.clone()),
+                tools: Some(ToolAllowlist {
+                    names: vec!["bash".into(), "harness_feedback".into()],
+                }),
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            AgentConfiguration {
+                mcp_connections: Some(providers),
+                tools: Some(ToolAllowlist {
+                    names: vec!["bash".into()],
+                }),
+                ..Default::default()
+            },
+            false,
+        ),
+    ] {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let tools = initial_context(workspace.path(), config, WebCredentials::default())
+            .await
+            .system_prompt_report
+            .expect("prompt report")
+            .tools;
+        assert_eq!(
+            tools.iter().any(|tool| tool.source == "harness_feedback"),
+            expected
+        );
+    }
 }
 
 #[tokio::test]
@@ -314,7 +450,7 @@ async fn start_worker(
                 ..Default::default()
             }),
             auth_path: Some(auth.to_str().expect("auth path").into()),
-            approval_mode: ApprovalMode::Auto.into(),
+            approval_mode: ApprovalMode::Bypass.into(),
             web_credentials: Some(web_credentials),
             ..configuration
         }),

@@ -14,7 +14,11 @@ from mirror import config as _config
 from mirror import distribution
 from mirror.cli import approval_modes
 from mirror.cli import (
+  acp,
+  acp_remote,
+  agents,
   cli,
+  headless_extensions,
   inference_choices,
   local_rpc_client,
   noninteractive,
@@ -40,8 +44,10 @@ def _startup_model(
   option = next((o for o in configured if o.model_id == model_id), None)
   if option is not None:
     return option
-  if model_id == _models.GEMINI_MODEL:
-    return _models.ModelOption(model_id, 'Gemini 4 Argon', api='gemini')
+  if model_id is not None and model_id in _models.GEMINI_MODELS:
+    return _models.ModelOption(
+      model_id, _models.GEMINI_MODELS[model_id], api='gemini'
+    )
   if model_id is not None and _models.is_reflection_default(model_id):
     return _models.ModelOption(model_id, 'Reflection', api='reflection')
   return configured[0] if configured and requested is None else None
@@ -72,6 +78,8 @@ def _resolve_remote_endpoint(args: argparse.Namespace) -> None:
 
   An empty flag or `$MIRROR_REMOTE_ENDPOINT` disables the remote gateway.
   """
+  if args.remote_endpoint is None:
+    args.remote_endpoint = os.environ.get('MIRROR_REMOTE_ENDPOINT')
   args.remote_endpoint_configured = args.remote_endpoint is not None
   if args.remote_endpoint is None:
     args.remote_endpoint = distribution.remote_endpoint()
@@ -97,7 +105,6 @@ def _parse_args() -> argparse.Namespace:
   )
   parser.add_argument(
     '--remote-endpoint',
-    default=os.environ.get('MIRROR_REMOTE_ENDPOINT'),
     help=(
       'AgentRPC gateway for /remote (default: $MIRROR_REMOTE_ENDPOINT, '
       'then the server this build was packaged with); empty disables it.'
@@ -144,6 +151,7 @@ def _parse_args() -> argparse.Namespace:
   parser.add_argument(
     '--api',
     choices=[
+      *(['mirror-server'] if distribution.remote_endpoint() else []),
       'reflection',
       'openai-codex-responses',
       'openai-responses',
@@ -305,6 +313,17 @@ def _parse_args() -> argparse.Namespace:
     help='Remember new external extensions as enabled without prompting; keep disabled ones off.',
   )
   parser.add_argument(
+    '--extension',
+    action='append',
+    default=[],
+    metavar='ABSOLUTE_DIRECTORY',
+    help=(
+      'Approve and require this extension in ACP (repeatable; ACP only). '
+      'Runs trusted Python in the CLI process; deploy the entire native CLI '
+      'in a credential-free sandbox. No extension auto-discovery.'
+    ),
+  )
+  parser.add_argument(
     'command',
     nargs='?',
     metavar='PROMPT|exec|acp|daemon',
@@ -329,6 +348,23 @@ def _parse_args() -> argparse.Namespace:
   args, remaining = parser.parse_known_args()
   if remaining:
     args = parser.parse_intermixed_args()
+  if args.extension:
+    if args.command != 'acp':
+      parser.error('--extension is supported only with acp')
+    if args.remote or args.remote_endpoint or args.remote_insecure:
+      parser.error(
+        '--extension requires local ACP execution, not remote options'
+      )
+    try:
+      headless_extensions.Selection(
+        tuple(pathlib.Path(path) for path in args.extension)
+      ).validate()
+    except ValueError as error:
+      parser.error(str(error))
+  if args.command == 'acp' and args.trust_extensions:
+    parser.error(
+      'acp requires explicit --extension approval, not --trust-extensions'
+    )
   _resolve_remote_endpoint(args)
   if args.command == 'daemon':
     if args.prompt not in ('start', 'stop', 'restart', 'status', 'address'):
@@ -375,7 +411,7 @@ def _parse_args() -> argparse.Namespace:
       args.conversation_id,
     )):
       parser.error(
-        f'{args.command} does not load extensions or resume existing sessions'
+        f'{args.command} does not support blanket extension trust, showcase, or resuming sessions'
       )
     if args.log_level == 'debug':
       parser.error(
@@ -445,6 +481,24 @@ def _parse_args() -> argparse.Namespace:
       args.compaction_model_base_url = compaction.base_url or None
   if args.api == 'openrouter':
     args.api = 'openai-chat-completions'
+  if (
+    not args.model_selection_override
+    and option is None
+    and args.api_key is None
+    and args.remote_endpoint
+    and not _custom_endpoint(args, 'OPENROUTER_BASE_URL')
+    and distribution.remote_endpoint()
+  ):
+    args.api = 'mirror-server'
+  if (args.model_api or args.api) == 'mirror-server' and (
+    not args.remote_endpoint
+    or args.api_key
+    or args.base_url
+    or args.model_base_url
+  ):
+    parser.error(
+      'mirror-server requires --remote-endpoint and does not take provider credentials or --base-url'
+    )
   if args.api is None:
     has_custom_endpoint = _custom_endpoint(args, 'OPENROUTER_BASE_URL')
     args.api = (
@@ -487,16 +541,25 @@ def _worker_config(
   config.pop('continue_all', None)
   config.pop('command', None)
   config.pop('prompt', None)
+  config.pop('extension', None)
   config.pop('update', None)
   config.pop('no_update', None)
   config.pop('reasoning_effort')
   config.pop('flush_scrollback')
+  if distribution.remote_endpoint() and args.remote_endpoint:
+    scheme = 'http' if args.remote_insecure else 'https'
+    config['inference_endpoint'] = f'{scheme}://{args.remote_endpoint}/v1'
   config.pop('remote_endpoint')
   config.pop('remote_insecure')
   config.pop('remote_endpoint_configured')
   config.pop('remote', None)
   config.pop('requested_model', None)
   config['database'] = str(_agent_database_path(args.database))
+  if config.get('tools') is None and (
+    args.command is None
+    or (args.command == 'daemon' and args.prompt == 'address')
+  ):
+    config['tools'] = agents.builtins(goals=True)
   settings = _config.Config(_config.default_path()).read()
   return (
     config
@@ -507,6 +570,7 @@ def _worker_config(
       'api_key': None,
       'web_provider': _config.web_provider(settings),
       'root_search_guard': True,
+      'harness_feedback': distribution.harness_feedback(),
     }
     | _memory.worker_config(settings)
   )
@@ -592,7 +656,6 @@ def main(logs: _logging.Logs | None = None) -> None:
     except ValueError as error:
       raise SystemExit(f'mirror: {error}') from None
   if args.command == 'acp':
-    from mirror.cli import acp, acp_remote
 
     def worker_config(conversation_id: str) -> Mapping[str, object]:
       return _worker_config(
@@ -614,13 +677,20 @@ def main(logs: _logging.Logs | None = None) -> None:
           reasoning_effort=args.reasoning_effort,
         )
       )
-    raise SystemExit(
-      acp.run(
+    try:
+      result = acp.run(
         _worker_command(),
         worker_config,
         reasoning_effort=args.reasoning_effort,
+        extension_selection=headless_extensions.Selection(
+          tuple(pathlib.Path(path) for path in args.extension)
+        )
+        if args.extension
+        else None,
       )
-    )
+    except (ValueError, headless_extensions.CapabilityError) as error:
+      raise SystemExit(f'mirror acp: {error}') from None
+    raise SystemExit(result)
   if args.command == 'exec':
     try:
       onboarding.ensure_consent(
@@ -642,7 +712,9 @@ def main(logs: _logging.Logs | None = None) -> None:
       )
     )
   try:
-    onboarding.ensure_consent(pathlib.Path.cwd())
+    onboarding.ensure_consent(
+      pathlib.Path.cwd(), server_inference=api == 'mirror-server'
+    )
   except ValueError as error:
     raise SystemExit(f'mirror: {error}') from None
   onboarding.ensure_install_id()

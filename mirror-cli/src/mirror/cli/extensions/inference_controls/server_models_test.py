@@ -19,6 +19,7 @@ from mirror.cli import actions, commands, extension, models, selection, state
 from mirror.cli.extensions.inference_controls import (
   extension as inference_controls,
 )
+from mirror.cli.extensions.inference_controls import server_models
 
 _MODELS = (
   mirror_pb2.Model(
@@ -155,6 +156,57 @@ async def test_model_picker_lists_the_servers_session_models() -> None:
   assert opened.selector.current == 'gpt-6-astra'
   assert opened.selector.on_select('claude-opus-5-5') == (
     actions.SetRemoteModel('claude-opus-5-5', 'anthropic-messages')
+  )
+
+
+def _endpoint(name: str, *, yours: bool) -> mirror_pb2.Model:
+  return mirror_pb2.Model(
+    id=f'{name}-served',
+    label=name,
+    api='openai-chat-completions',
+    context_window=131_072,
+    endpoint=mirror_pb2.InferenceEndpoint(
+      name=name,
+      cluster='crusoe-h200',
+      base_url=f'https://{name}.crusoe-h200.i.example.test/v1',
+      created_by='jake@example.test' if yours else 'eason@example.test',
+      created_by_caller=yours,
+    ),
+  )
+
+
+_ENDPOINTS = (
+  *_MODELS,
+  *(_endpoint(f'mine-{index}', yours=True) for index in range(6)),
+  _endpoint('theirs', yours=False),
+)
+
+
+def test_model_picker_suggests_your_newest_endpoints_before_the_rest() -> None:
+  choices = server_models.server_model_choices(_ENDPOINTS)
+
+  assert [(choice.section, choice.label) for choice in choices] == [
+    ('Server models', 'GPT-6 Astra'),
+    ('Server models', 'Claude Opus 5.5'),
+    *(('Your recent endpoints', f'mine-{index}') for index in range(5)),
+    ('infctl endpoints', 'mine-5'),
+    ('infctl endpoints', 'theirs'),
+  ]
+  assert choices[-1].search_terms == (
+    'theirs-served',
+    'crusoe-h200',
+    'eason@example.test',
+  )
+
+
+def test_picking_an_endpoint_sends_its_url_with_its_served_model() -> None:
+  url = 'https://theirs.crusoe-h200.i.example.test/v1'
+
+  assert server_models.server_model_action(_ENDPOINTS, url) == (
+    actions.SetRemoteModel('theirs-served', 'openai-chat-completions', url)
+  )
+  assert server_models.server_model_action(_ENDPOINTS, 'theirs') == (
+    actions.SetRemoteModel('theirs-served', 'openai-chat-completions', url)
   )
 
 

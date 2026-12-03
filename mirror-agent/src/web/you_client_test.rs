@@ -8,7 +8,7 @@ use pretty_assertions::assert_eq;
 use serde_json::json;
 
 use super::*;
-use crate::tools::web_test_server::{TestResponse, TestServer};
+use crate::tools::web::web_test_server::{TestResponse, TestServer};
 
 #[tokio::test]
 async fn contents_requests_full_markdown_and_preserves_page_fields() {

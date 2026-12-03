@@ -25,6 +25,11 @@ class ExecutionContext:
   """Client-local execution metadata, separate from tool arguments."""
 
   origin: CallOrigin = CallOrigin.MODEL
+  session_id: str | None = None
+  tool_call_id: str | None = None
+  """Original native model call ID, absent when no model ancestry is known."""
+  dispatch_id: str | None = None
+  """Host dispatch identity used for response routing, not model correlation."""
 
 
 MODEL_CONTEXT = ExecutionContext()

@@ -115,7 +115,7 @@ async fn start_local_rpc(database: &Path, workspace: &Path) -> LocalMirrorRpc {
         Box::new(tool_executor),
         Box::new(store),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -235,22 +235,70 @@ async fn fork_validates_the_boundary_and_leaves_the_source_running() {
 }
 
 #[tokio::test]
-async fn response_fork_rejects_a_user_message_boundary() {
+async fn inclusive_forks_can_end_inside_a_turn() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let database = directory.path().join("react.db");
     let rpc = start_local_rpc(&database, directory.path()).await;
-    let rejected = rpc
+    let source = rpc.service.messages().await.expect("source trace");
+    let call = source.iter().position(|entry| matches!(entry.chat_message(), Some(chat_record::Message::Assistant(message)) if !message.tool_calls.is_empty())).expect("tool call");
+    let child = rpc
         .fork_session(Request::new(ForkSessionRequest {
             source_session_id: "session".into(),
-            after_entry_id: "user-1".into(),
+            after_entry_id: source[call].id.clone(),
             ..Default::default()
         }))
         .await
-        .expect_err("a user message is not a completed assistant response");
-    assert_eq!(rejected.code(), tonic::Code::InvalidArgument);
+        .expect("fork before tool result")
+        .into_inner()
+        .session_id;
+    let mut store =
+        SQLiteStore::open(&database, &child, directory.path(), false, false).expect("open child");
     assert_eq!(
-        rejected.message(),
-        "entry \"user-1\" is not a completed assistant-response boundary"
+        store.load(&child, true).await.expect("child trace"),
+        source[..=call]
+    );
+    rpc.service.close().await.expect("close source");
+}
+
+#[tokio::test]
+async fn snapshot_fork_rejects_mixed_boundaries_and_seals_tools_in_the_child_only() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let database = directory.path().join("react.db");
+    let rpc = start_local_rpc(&database, directory.path()).await;
+    let source = rpc.service.messages().await.expect("parent trace");
+    let call = source.iter().position(|event| matches!(event.chat_message(), Some(chat_record::Message::Assistant(message)) if !message.tool_calls.is_empty())).expect("tool call");
+    let mut request = ForkSessionRequest {
+        source_session_id: "session".into(),
+        session_id: Uuid::new_v4().to_string(),
+        at_entry_id: "user-1".into(),
+        snapshot: Some(ForkSnapshot {
+            after_entry_id: source[call].id.clone(),
+            tail: Vec::new(),
+        }),
+        ..Default::default()
+    };
+    let mixed = rpc
+        .fork_session(Request::new(request.clone()))
+        .await
+        .expect_err("never downgrade a snapshot to a rewind");
+    assert_eq!(mixed.code(), tonic::Code::InvalidArgument);
+    request.at_entry_id.clear();
+    let child = rpc
+        .fork_session(Request::new(request))
+        .await
+        .expect("fork using the same child ID")
+        .into_inner()
+        .session_id;
+    let mut store =
+        SQLiteStore::open(&database, &child, directory.path(), false, false).expect("open child");
+    let history = store.load(&child, true).await.expect("child history");
+    assert_eq!(history[..=call], source[..=call]);
+    assert!(
+        matches!(history[call + 1].chat_message(), Some(chat_record::Message::Tool(result)) if result.tool_call_id == "call-1")
+    );
+    assert_eq!(
+        rpc.service.messages().await.expect("unchanged parent"),
+        source
     );
     rpc.service.close().await.expect("close source");
 }

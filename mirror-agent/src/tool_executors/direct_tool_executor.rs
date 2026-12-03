@@ -9,11 +9,13 @@ use std::time::Instant;
 use futures_util::FutureExt;
 use mirror_protocol::ToolCall;
 use mirror_protocol::ToolInventory;
+use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::ExecutionContext;
 
-use super::tool_batch::{run_batch, BatchCall};
+use super::tool_batch::{isolate, run_batch, BatchCall};
+use super::tool_trace::ToolTrace;
 use crate::tool_executors::{ToolExecutor, ToolExecutorError};
 use crate::tools::{AnyTool, ToolDefinition, ToolOutput};
 
@@ -54,6 +56,8 @@ impl DirectToolExecutor {
 
     fn execute_call(
         &self,
+        batch: Uuid,
+        index: usize,
         call: &ToolCall,
         allowed: bool,
         context: &ExecutionContext,
@@ -71,31 +75,52 @@ impl DirectToolExecutor {
             .with_web_provider(None)
             .with_tool_call_id(call.id.clone());
         let execution = async move {
-            if call.r#type != "function" {
-                return ToolOutput::error(format!("unsupported tool call type {:?}", call.r#type));
+            let mut trace = super::tool_trace::claim(batch, index)
+                .unwrap_or_else(|| ToolTrace::new(tool.as_deref(), &call, &context));
+            let span = trace.span.clone();
+            async move {
+                if call.r#type != "function" {
+                    return trace.finish(
+                        "invalid_call",
+                        ToolOutput::error(format!("unsupported tool call type {:?}", call.r#type)),
+                    );
+                }
+                let Some(function) = &call.function else {
+                    return trace
+                        .finish("invalid_call", ToolOutput::error("missing tool function"));
+                };
+                let Some(tool) = tool else {
+                    return trace.finish(
+                        "unknown_tool",
+                        ToolOutput::failure(format!("Unknown tool: {}", function.name)),
+                    );
+                };
+                if !allowed {
+                    return trace.finish("rejected", ToolOutput::error("Tool call rejected."));
+                }
+                if !context.tool_enabled(&function.name) {
+                    return trace.finish(
+                        "disabled",
+                        ToolOutput::error(format!(
+                            "Tool disabled for this chat: {}",
+                            function.name
+                        )),
+                    );
+                }
+                if let Err(error) = context.check_pre_tool_hooks() {
+                    return trace.finish("rejected", ToolOutput::error(error.to_string()));
+                }
+                let output = isolate(async {
+                    let started = Instant::now();
+                    let mut output = tool.execute(&function.arguments, &context).await;
+                    output.duration = Some(started.elapsed());
+                    output
+                })
+                .await;
+                trace.finish(if output.success { "ok" } else { "error" }, output)
             }
-            let Some(function) = &call.function else {
-                return ToolOutput::error("missing tool function");
-            };
-            let Some(tool) = tool else {
-                return ToolOutput::failure(format!("Unknown tool: {}", function.name));
-            };
-            if !allowed {
-                return ToolOutput::error("Tool call rejected.");
-            }
-            if !context.tool_enabled(&function.name) {
-                return ToolOutput::error(format!(
-                    "Tool disabled for this chat: {}",
-                    function.name
-                ));
-            }
-            if let Err(error) = context.check_pre_tool_hooks() {
-                return ToolOutput::error(error.to_string());
-            }
-            let started = Instant::now();
-            let mut output = tool.execute(&function.arguments, &context).await;
-            output.duration = Some(started.elapsed());
-            output
+            .instrument(span)
+            .await
         }
         .boxed();
         BatchCall {
@@ -144,13 +169,16 @@ impl ToolExecutor for DirectToolExecutor {
                     tool.unavailable_reason = Some("Not configured for this chat.".into());
                 }
             }
-            ToolInventory { tools }
+            ToolInventory {
+                tools,
+                ..ToolInventory::default()
+            }
         })
     }
 
     fn execute(
         &self,
-        _batch_id: Uuid,
+        batch_id: Uuid,
         calls: &[ToolCall],
         allowed: &[bool],
         context: &ExecutionContext,
@@ -158,7 +186,10 @@ impl ToolExecutor for DirectToolExecutor {
         let calls = calls
             .iter()
             .zip(allowed)
-            .map(|(call, allowed)| self.execute_call(call, *allowed, context))
+            .enumerate()
+            .map(|(index, (call, allowed))| {
+                self.execute_call(batch_id, index, call, *allowed, context)
+            })
             .collect();
         Box::pin(run_batch(calls).map(Ok))
     }

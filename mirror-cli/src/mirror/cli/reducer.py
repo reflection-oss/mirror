@@ -126,7 +126,7 @@ def _unsaved_instructions(turn: _state.TurnState) -> tuple[str, ...]:
 
 
 def _submit_instruction(
-  state: _state.State, instruction: str
+  state: _state.State, instruction: str, *, follow_up: bool = False
 ) -> tuple[_state.State, tuple[effects.Effect, ...]]:
   if state.lifecycle.disconnect_reason is not None:
     return _restore_draft(state, instruction)
@@ -136,7 +136,7 @@ def _submit_instruction(
       queued=(*state.turn.queued, instruction),
     )
     return dataclasses.replace(state, turn=turn), (
-      effects.SendQueuedInstruction(instruction),
+      effects.SendQueuedInstruction(instruction, follow_up=follow_up),
     )
   return state, (effects.RunTurn(instruction),)
 
@@ -279,12 +279,13 @@ def _reduce(
   match action:
     case _actions.RunFrontendCommand(name, arguments):
       return state, (effects.RunFrontendCommand(name, arguments),)
-    case _actions.ComposerSubmit():
+    case _actions.ComposerSubmit(follow_up=follow_up):
       return _reduce(
         state,
         _actions.SubmitRequested(
           state.completion.skill.selected_item(state.completion.skills),
           state.completion.slash.selected_item(state.completion.commands),
+          follow_up=follow_up,
         ),
       )
     case _actions.ComposerNewline():
@@ -441,25 +442,26 @@ def _reduce(
       return state, (effects.EmitText(text, style),)
     case _actions.QuitApp():
       return state, (effects.ExitApp(),)
-    case _actions.RestartDaemon(confirmed):
+    case _actions.RestartDaemon(confirmed, reason):
       if not state.supervised:
         return state, (
           effects.EmitError('workspace supervision is unavailable'),
         )
       if confirmed:
         return state, (effects.RestartDaemon(),)
+      details = (
+        'Interrupt local workers in every CLI and Electron window.\n'
+        'Local turns stay paused; pending approvals are canceled.\n'
+        'Unfinished tool outcomes may be unknown. Tabs and drafts are kept.\n'
+        'Remote agents keep running.'
+      )
       return _reduce(
         state,
         _actions.OpenSelector(
           selection.Selector(
             id='daemon-restart',
             title='Restart the shared daemon?',
-            header=(
-              'Interrupt local workers in every CLI and Electron window.\n'
-              'Local turns stay paused; pending approvals are canceled.\n'
-              'Unfinished tool outcomes may be unknown. Tabs and drafts are kept.\n'
-              'Remote agents keep running.'
-            ),
+            header=f'{reason}\n\n{details}' if reason else details,
             choices=(
               selection.Choice('cancel', 'Cancel'),
               selection.Choice('restart', 'Interrupt workers and restart'),
@@ -494,6 +496,28 @@ def _reduce(
           effects.EmitError('worktree supervision is unavailable'),
         )
       return state, (effects.RenameWorktree(alias),)
+    case _actions.GoalCommand(arguments):
+      if state.session.read_only:
+        return state, (effects.EmitError('This conversation is read-only.'),)
+      if not state.lifecycle.started:
+        if not arguments and not state.lifecycle.failure:
+          session = dataclasses.replace(
+            state.session, goal_status_requested=True
+          )
+          return dataclasses.replace(state, session=session), (
+            effects.EmitText('Checking /goal when the worker connects…'),
+          )
+        updated, restored = _restore_draft(
+          state, f'/goal {arguments}'.rstrip(), remove_queued=False
+        )
+        return updated, (
+          *restored,
+          effects.EmitText(
+            'Worker not connected. Send /goal again after it connects.',
+            style='ui.warning',
+          ),
+        )
+      return state, (effects.GoalCommand(arguments),)
     case _actions.CompactConversation():
       return state, (effects.CompactConversation(),)
     case _actions.RewindSession():
@@ -514,12 +538,12 @@ def _reduce(
           effects.EmitError('remote model is configured by the server'),
         )
       return state, (effects.ResolveModel(model_id),)
-    case _actions.SetRemoteModel(model_id, api):
+    case _actions.SetRemoteModel(model_id, api, base_url):
       if not state.session.remote:
         return state, (
           effects.EmitError('server models are picked from a remote tab'),
         )
-      return state, (effects.SwitchRemoteModel(model_id, api),)
+      return state, (effects.SwitchRemoteModel(model_id, api, base_url),)
     case _actions.SetSpeed(speed):
       status_bar = dataclasses.replace(state.status_bar, speed=speed)
       if speed == 'fast':
@@ -631,11 +655,11 @@ def _reduce(
       return state, (effects.CreateSandboxWorkspace(name),)
     case _actions.LoadRemoteSessions():
       return state, (effects.LoadRemoteSessions(),)
-    case _actions.CreateRemote(title, remote_workspace, escalated):
+    case _actions.CreateRemote(title, remote_workspace, act_for_me):
       if not state.supervised:
         return state, (effects.EmitError('agent supervision is unavailable'),)
       return state, (
-        effects.CreateRemoteAgent(title, remote_workspace, escalated),
+        effects.CreateRemoteAgent(title, remote_workspace, act_for_me),
       )
     case _actions.Drop():
       if not state.supervised:
@@ -787,7 +811,8 @@ def _reduce(
       )
     case _actions.TurnStarted(observed_at, spinner_color):
       state = dataclasses.replace(
-        state, turn=dataclasses.replace(state.turn, output_tokens=0)
+        state,
+        turn=dataclasses.replace(state.turn, output_tokens=0, outcome=None),
       )
       activity = dataclasses.replace(
         state.activity,
@@ -799,7 +824,7 @@ def _reduce(
       )
       return _with_activity(state, activity), ()
     case _actions.AgentTurnStarted(observed_at):
-      turn = dataclasses.replace(state.turn, agent_turn=True)
+      turn = dataclasses.replace(state.turn, agent_turn=True, outcome=None)
       activity = dataclasses.replace(
         state.activity,
         busy=True,
@@ -1041,8 +1066,14 @@ def _reduce(
         failure=None,
         disconnect_reason=None,
         synchronizing=False,
+        suggest_daemon_restart=False,
       )
-      return dataclasses.replace(state, lifecycle=lifecycle), ()
+      session = dataclasses.replace(state.session, goal_status_requested=False)
+      return dataclasses.replace(state, lifecycle=lifecycle, session=session), (
+        (effects.GoalCommand(''),)
+        if state.session.goal_status_requested
+        else ()
+      )
     case _actions.WorkerStopped():
       lifecycle = dataclasses.replace(state.lifecycle, started=False)
       turn = dataclasses.replace(state.turn, agent_turn=False)
@@ -1056,6 +1087,8 @@ def _reduce(
         started=False,
         failure=message,
         synchronizing=False,
+        suggest_daemon_restart=isinstance(action, _actions.WorkerFailed)
+        and action.suggest_daemon_restart,
         disconnect_reason=message
         if isinstance(action, _actions.WorkerFailed) and action.disconnected
         else None,
@@ -1074,7 +1107,9 @@ def _reduce(
         lifecycle=lifecycle,
         activity=activity,
         turn=turn,
-        session=dataclasses.replace(state.session, replaying=False),
+        session=dataclasses.replace(
+          state.session, replaying=False, goal_status_requested=False
+        ),
         selector=_state.SelectorState()
         if state.selector.id == 'history'
         else state.selector,
@@ -1182,11 +1217,12 @@ def _reduce(
         composer=edit,
         completion=_state.CompletionState(),
       ), (effects.SetComposerText(edit.text, edit.cursor),)
-    case _actions.SubmitRequested(selected_skill, selected_command):
-      if (
-        state.lifecycle.disconnect_reason is not None
-        and not state.composer.text.startswith('/')
-      ):
+    case _actions.SubmitRequested(
+      selected_skill, selected_command, slash_command, follow_up=follow_up
+    ):
+      if slash_command is None and state.composer.text.startswith('/'):
+        return state, (effects.ResolveSlashSubmission(state.composer, action),)
+      if state.lifecycle.disconnect_reason is not None and not slash_command:
         if state.lifecycle.failure is not None:
           return state, (effects.RetryWorker(),)
         return state, ()
@@ -1235,7 +1271,7 @@ def _reduce(
           effects.ResetComposer(append_to_history=True),
           effects.RunShellCommand(instruction[1:].lstrip()),
         )
-      if commands.looks_like_slash_command(state.composer.text):
+      if slash_command:
         return _clear_composer(state), (
           effects.ResetComposer(),
           effects.RunSlashCommand(instruction),
@@ -1243,7 +1279,7 @@ def _reduce(
       if state.rewind.staged is not None:
         return _reduce(state, _actions.SetRewindConfirming(True))
       next_state, instruction_effects = _submit_instruction(
-        _clear_composer(state), instruction
+        _clear_composer(state), instruction, follow_up=follow_up
       )
       return next_state, (
         effects.ResetComposer(append_to_history=True),
@@ -1288,9 +1324,15 @@ def _reduce(
     case _actions.CompactionFinished():
       turn = dataclasses.replace(state.turn, compaction_started=None)
       return dataclasses.replace(state, turn=turn), ()
+    case _actions.TurnEnding(outcome):
+      turn = dataclasses.replace(state.turn, outcome=outcome)
+      return dataclasses.replace(state, turn=turn), ()
     case _actions.TurnFinished(duration):
       turn = dataclasses.replace(
         state.turn,
+        outcome=None
+        if state.session.replaying
+        else state.turn.outcome or 'completed',
         compaction_started=None,
         interrupt_id=None,
         agent_turn=False,
@@ -1344,6 +1386,7 @@ def _reduce(
       session = dataclasses.replace(
         state.session,
         conversation_id=conversation_id,
+        goal_status_requested=False,
         has_user_message=False,
         restore_pending=not state.session.pending_switch.create
         if state.session.pending_switch is not None

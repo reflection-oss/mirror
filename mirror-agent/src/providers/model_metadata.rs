@@ -118,7 +118,8 @@ async fn discover_context_window(
         return Ok(window);
     }
     // Google's window is shared by input, thinking, and output; no catalog probe is needed.
-    if config.api == ModelApi::Gemini && config.model == "gemini-4-argon" {
+    if config.api == ModelApi::Gemini && super::gemini::supports_developer_api_model(&config.model)
+    {
         return Ok(1_048_576);
     }
     // The plan-billed Codex backend has no model catalog.
@@ -374,7 +375,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlisted_model_resolves_through_the_per_model_endpoint() {
-        use crate::tools::web_test_server::{TestResponse, TestServer};
+        use crate::tools::web::web_test_server::{TestResponse, TestServer};
         let mut server = TestServer::start(vec![
             TestResponse::json(
                 200,
@@ -399,7 +400,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_model_is_missing_after_the_per_model_lookup() {
-        use crate::tools::web_test_server::{TestResponse, TestServer};
+        use crate::tools::web::web_test_server::{TestResponse, TestServer};
         let server = TestServer::start(vec![
             TestResponse::json(200, json!({"data": []})),
             TestResponse::json(404, json!({"error": {"code": "model_not_found"}})),
@@ -414,7 +415,7 @@ mod tests {
 
     #[tokio::test]
     async fn per_model_lookup_failure_reports_the_endpoint_error() {
-        use crate::tools::web_test_server::{TestResponse, TestServer};
+        use crate::tools::web::web_test_server::{TestResponse, TestServer};
         let server = TestServer::start(vec![
             TestResponse::json(200, json!({"data": []})),
             TestResponse::json(503, json!({"error": "unavailable"})),
