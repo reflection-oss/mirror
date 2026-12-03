@@ -196,7 +196,7 @@ async fn start_worker(
                 ..Default::default()
             }),
             auth_path: Some(auth.to_str().expect("auth path").into()),
-            approval_mode: ApprovalMode::Auto.into(),
+            approval_mode: ApprovalMode::Bypass.into(),
             ..Default::default()
         }),
         rpc_address: format!("unix:{}", directory.join("agent.sock").display()),

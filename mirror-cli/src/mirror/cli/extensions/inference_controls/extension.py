@@ -16,6 +16,7 @@ from mirror.protocol import (
 )
 from prompt_toolkit.layout import containers, controls
 
+from mirror import distribution
 from mirror.cli import (
   actions,
   api_keys,
@@ -61,6 +62,14 @@ def _credential_hint(api: str) -> str:
 def _protocol_choices(local: bool) -> tuple[selection.Choice, ...]:
   """The wire protocols, always offered even without a models config."""
   choices: list[selection.Choice] = []
+  if distribution.remote_endpoint():
+    choices.append(
+      selection.Choice(
+        'mirror-server',
+        'Mirror server',
+        'Use server inference without a provider key',
+      )
+    )
   for api, label in models.WIRE_PROTOCOLS:
     if api == 'llama_cpp' and not local:
       continue
@@ -136,11 +145,24 @@ def _select_inference(
   value: str,
   runtime: local_models_client.Client | None = None,
   base: str = '',
+  inference_endpoint: str = '',
 ) -> actions.Action:
   """Route a picker choice to a model picker, protocol default, or model id."""
   # Each protocol offers many models, so drill into a secondary picker. When a
   # protocol's credentials are absent the fetch cannot succeed, so fall back to
   # its default model rather than opening a picker that would only error.
+  if (
+    value == 'mirror-server'
+    and inference_endpoint
+    and distribution.remote_endpoint()
+  ):
+    return _model_picker(
+      'mirror-models',
+      'Mirror server model',
+      lambda model: _model_selected(model, value),
+      empty='Fetching server models…',
+      load=lambda: inference_choices.fetch_server_models(inference_endpoint),
+    )
   if value == 'reflection':
     if not reflection.has_key():
       return _default_model(value)
@@ -191,8 +213,8 @@ def _select_inference(
       'codex-models',
       'ChatGPT model',
       _codex_model_selected,
-      empty='No models available.',
-      choices=inference_choices.codex_choices(),
+      empty='Fetching ChatGPT models…',
+      load=inference_choices.fetch_codex_models,
     )
   if value == 'gemini':
     return _model_picker(
@@ -239,7 +261,9 @@ def model_command(
     return (
       actions.SetModel(arguments)
       if context.daemon_models is not None
-      else _select_inference(arguments, runtime, base)
+      else _select_inference(
+        arguments, runtime, base, context.inference_endpoint
+      )
     )
   return actions.OpenSelector(
     model_selector(
@@ -247,6 +271,7 @@ def model_command(
       runtime,
       base,
       options=context.daemon_models,
+      inference_endpoint=context.inference_endpoint,
     )
   )
 
@@ -257,6 +282,7 @@ def model_selector(
   base: str = '',
   *,
   options: tuple[models.ModelOption, ...] | None = None,
+  inference_endpoint: str = '',
 ) -> selection.Selector[actions.Action]:
   """Build the shared model picker for commands and sign-in."""
   configured = tuple(
@@ -268,7 +294,7 @@ def model_selector(
     'Switch model or protocol',
     (_protocol_choices(runtime is not None) if options is None else ())
     + configured,
-    (lambda value: _select_inference(value, runtime, base))
+    (lambda value: _select_inference(value, runtime, base, inference_endpoint))
     if options is None
     else actions.SetModel,
     current=current_model,

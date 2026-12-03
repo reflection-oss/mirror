@@ -20,8 +20,9 @@ mirror-protocol = { version = "0.1.0", path = "../protocols/mirror_agent" }
 mirror-sandbox = { path = "../mirror-sandbox" }
 nix = { version = "0.27", features = ["process", "signal"] }
 prost = "0.14"
+pty-process = { version = "0.5", features = ["async"] }
 ring = "0.17"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "termios"] }
 rustls = { version = "0.23", default-features = false, features = [
   "logging",
   "ring",

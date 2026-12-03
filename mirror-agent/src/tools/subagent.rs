@@ -26,6 +26,7 @@ use super::{DirectToolExecutor, RemoteToolExecutor, ToolExecutor};
 use crate::providers::ModelProvider;
 use crate::providers::ModelProviderConfig;
 use crate::providers::ModelRequestGuard;
+use crate::providers::TracedModel;
 use crate::react::InMemoryStore;
 use crate::react::ReactAgent;
 use crate::react::ReactAgentConfig;
@@ -40,6 +41,7 @@ use crate::ReactAgentServiceHandle;
 use crate::ReactServiceEvent;
 use crate::TaskContext;
 use crate::TaskResolution;
+use tracing::Instrument;
 
 /// Run isolated agent tasks with non-recursive tools.
 #[derive(Clone)]
@@ -50,10 +52,12 @@ pub struct SubagentTool {
     provider: ModelProviderConfig,
     settings_directory: Option<PathBuf>,
     request_guard: Option<Arc<dyn ModelRequestGuard>>,
+    dns_resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
     agent: ReactAgentConfig,
     environment: Option<EnvironmentInfo>,
     tools: Vec<Arc<dyn AnyTool>>,
     resolved: Option<ResolvedInstructions>,
+    active_context: Option<tokio::sync::watch::Receiver<ResolvedInstructions>>,
 }
 
 /// Arguments accepted by the subagent tool.
@@ -79,11 +83,13 @@ impl SubagentTool {
             parent_conversation_id: parent_conversation_id.into(),
             provider,
             request_guard: None,
+            dns_resolver: None,
             settings_directory: None,
             agent,
             environment,
             tools,
             resolved: None,
+            active_context: None,
         })
     }
 
@@ -101,10 +107,25 @@ impl SubagentTool {
         self
     }
 
+    pub fn with_active_context(
+        mut self,
+        active: tokio::sync::watch::Receiver<ResolvedInstructions>,
+    ) -> Self {
+        self.active_context = Some(active);
+        self
+    }
+
     /// Apply the parent's authorization to every subagent model request.
     #[must_use]
     pub fn with_request_guard(mut self, guard: Arc<dyn ModelRequestGuard>) -> Self {
         self.request_guard = Some(guard);
+        self
+    }
+
+    /// Resolve subagent model endpoints as the parent's model client does.
+    #[must_use]
+    pub fn with_dns_resolver(mut self, resolver: Arc<dyn reqwest::dns::Resolve>) -> Self {
+        self.dns_resolver = Some(resolver);
         self
     }
 }
@@ -180,7 +201,11 @@ impl SubagentTool {
             prompt_injection_policy: context.prompt_injection_policy(),
             working_directory: Some(self.working_directory.clone()),
             environment: self.environment.clone(),
-            resolved: self.resolved.clone(),
+            resolved: self
+                .active_context
+                .as_ref()
+                .map(|r| r.borrow().clone())
+                .or_else(|| self.resolved.clone()),
             ..SystemPromptConfig::default()
         };
         self.spawn_executor(
@@ -207,6 +232,7 @@ impl SubagentTool {
         let parent_api = provider.api;
         let settings_directory = self.settings_directory.clone();
         let request_guard = self.request_guard.clone();
+        let dns_resolver = self.dns_resolver.clone();
         let inference = context.inference_config().ok_or_else(|| {
             ToolError::Execution("active turn has no inference config".to_string())
         })?;
@@ -216,97 +242,144 @@ impl SubagentTool {
                 "subagent",
                 Some("Starting…".to_string()),
                 crate::TaskBehavior::Detach,
-                move |task_context| async move {
-                    let result: Result<ToolOutput, ToolError> = async {
-                        let conversation_id = format!(
-                            "{parent_conversation_id}-subagent-{}",
-                            task_context.task_id()
-                        );
-                        let provider = provider
-                            .for_inference(&inference)
-                            .map_err(|error| ToolError::Execution(error.to_string()))?;
-                        let settings_directory =
-                            settings_directory.filter(|_| provider.api == parent_api);
-                        let model = ModelProvider::new(
-                            ModelProviderConfig {
-                                prompt_cache_key: conversation_id.clone(),
-                                ..provider
-                            },
-                            request_guard,
-                        )
-                        .await
-                        .map_err(|error| ToolError::Execution(error.to_string()))?
-                        .with_settings_directory(settings_directory);
-                        let skills = if system_prompt.include_skills {
-                            system_prompt.resolved.as_ref().map_or_else(
-                                || load_skills(&workspace_root, None),
-                                |resolved| resolved.skills.clone(),
+                move |task_context| {
+                    // An accepted task can keep running after its invoking tool has returned.
+                    let span = tracing::info_span!(
+                        parent: None, "subagent.run",
+                        session.id = parent_conversation_id.as_str(),
+                        turn.id = tracing::field::Empty,
+                        outcome = tracing::field::Empty,
+                        otel.status_code = tracing::field::Empty,
+                    );
+                    crate::record_current_turn(&span);
+                    span.follows_from(tracing::Span::current());
+                    let mut run = SubagentRun {
+                        span: span.clone(),
+                        outcome: "cancelled",
+                        delivery: task_context.clone(),
+                    };
+                    async move {
+                        let result: Result<ToolOutput, ToolError> = async {
+                            let conversation_id = format!(
+                                "{parent_conversation_id}-subagent-{}",
+                                task_context.task_id()
+                            );
+                            let provider = provider
+                                .for_inference(&inference)
+                                .map_err(|error| ToolError::Execution(error.to_string()))?;
+                            let settings_directory =
+                                settings_directory.filter(|_| provider.api == parent_api);
+                            let mut model = ModelProvider::new(
+                                ModelProviderConfig {
+                                    prompt_cache_key: conversation_id.clone(),
+                                    ..provider
+                                },
+                                request_guard,
                             )
-                        } else {
-                            Vec::new()
-                        };
-                        let agent = ReactAgent::new(
-                            model.clone(),
-                            model,
-                            None,
-                            SummaryCompactorFactory,
-                            tool_executor.as_ref(),
-                            system_prompt,
-                            agent_config,
-                        )
-                        .map_err(|error| ToolError::Execution(error.to_string()))?;
-                        let (service, runtime) = ReactAgentService::start(
-                            agent,
-                            tool_executor,
-                            Box::new(InMemoryStore::default()),
-                            conversation_id,
-                            approval_parent.approval_mode(),
-                            skills,
-                            Vec::new(),
-                            None,
-                            tokio::sync::broadcast::channel(1024).0,
-                            Some(&approval_parent),
-                            Vec::new(),
-                        )
-                        .await
-                        .map_err(|error| ToolError::Execution(error.to_string()))?;
-                        task_context
-                            .spawn(runtime)
-                            .map_err(|error| ToolError::Execution(error.to_string()))?;
-                        let mut events = service.events();
-                        service
-                            .set_inference_config(inference)
                             .await
                             .map_err(|error| ToolError::Execution(error.to_string()))?;
-                        let result = match service.execute(AgentMessage {
-                            id: "subagent-user".to_string(),
-                            payload: Some(agent_message::Payload::Chat(ChatRecord {
-                                message: Some(chat_record::Message::User(UserMessage {
-                                    parts: Vec::new(),
-                                    documents: Vec::new(),
-                                    checkpoint: None,
-                                    images: Vec::new(),
-                                    content: prompt,
-                                })),
-                                success: true,
-                                ..ChatRecord::default()
-                            })),
-                            ..AgentMessage::default()
-                        }) {
-                            Ok(_) => {
-                                collect_subagent_result(&service, &mut events, task_context).await
+                            if let Some(resolver) = dns_resolver {
+                                model = model
+                                    .with_dns_resolver(resolver)
+                                    .await
+                                    .map_err(|error| ToolError::Execution(error.to_string()))?;
                             }
-                            Err(error) => ToolOutput::error(error.to_string()),
-                        };
-                        let _ = service.close().await;
-                        Ok(result)
+                            let model = model.with_settings_directory(settings_directory);
+                            let skills = if system_prompt.include_skills {
+                                system_prompt.resolved.as_ref().map_or_else(
+                                    || load_skills(&workspace_root, None),
+                                    |resolved| resolved.skills.clone(),
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            let agent = ReactAgent::new(
+                                TracedModel::new(model.clone(), &parent_conversation_id),
+                                model,
+                                None,
+                                SummaryCompactorFactory,
+                                tool_executor.as_ref(),
+                                system_prompt,
+                                agent_config,
+                            )
+                            .map_err(|error| ToolError::Execution(error.to_string()))?;
+                            let (service, runtime) = ReactAgentService::start(
+                                agent,
+                                tool_executor,
+                                Box::new(InMemoryStore::default()),
+                                conversation_id,
+                                approval_parent.approval_mode(),
+                                skills,
+                                Vec::new(),
+                                None,
+                                tokio::sync::broadcast::channel(1024).0,
+                                Some(&approval_parent),
+                                Vec::new(),
+                            )
+                            .await
+                            .map_err(|error| ToolError::Execution(error.to_string()))?;
+                            task_context
+                                .spawn(runtime.in_current_span())
+                                .map_err(|error| ToolError::Execution(error.to_string()))?;
+                            let mut events = service.events();
+                            service
+                                .set_inference_config(inference)
+                                .await
+                                .map_err(|error| ToolError::Execution(error.to_string()))?;
+                            let result = match service.execute(AgentMessage {
+                                id: "subagent-user".to_string(),
+                                payload: Some(agent_message::Payload::Chat(ChatRecord {
+                                    message: Some(chat_record::Message::User(UserMessage {
+                                        parts: Vec::new(),
+                                        documents: Vec::new(),
+                                        checkpoint: None,
+                                        images: Vec::new(),
+                                        content: prompt,
+                                    })),
+                                    success: true,
+                                    ..ChatRecord::default()
+                                })),
+                                ..AgentMessage::default()
+                            }) {
+                                Ok(_) => {
+                                    collect_subagent_result(&service, &mut events, task_context)
+                                        .await
+                                }
+                                Err(error) => ToolOutput::error(error.to_string()),
+                            };
+                            let _ = service.close().await;
+                            Ok(result)
+                        }
+                        .await;
+                        let output =
+                            result.unwrap_or_else(|error| ToolOutput::error(error.to_string()));
+                        run.outcome = if output.success { "ok" } else { "error" };
+                        drop(run);
+                        output
                     }
-                    .await;
-                    result.unwrap_or_else(|error| ToolOutput::error(error.to_string()))
+                    .instrument(span)
                 },
             )
             .await
             .map_err(|error| ToolError::Execution(error.to_string()))
+    }
+}
+
+struct SubagentRun {
+    span: tracing::Span,
+    outcome: &'static str,
+    delivery: TaskContext,
+}
+
+// Drop also covers cancellation, where the work future is dropped before the
+// task manager reports the result.
+impl Drop for SubagentRun {
+    fn drop(&mut self) {
+        self.span.record("outcome", self.outcome);
+        if self.outcome == "error" {
+            self.span.record("otel.status_code", "ERROR");
+        }
+        self.delivery.trace_delivery(&self.span);
     }
 }
 

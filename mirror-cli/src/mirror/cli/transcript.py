@@ -101,6 +101,32 @@ def index_tool_calls(
     )
 
 
+def _is_goal(entry: agent_pb2.AgentMessage) -> bool:
+  return (
+    entry.extension.extension == 'mirror.goal'
+    and entry.extension.kind == 'snapshot'
+    and entry.extension.survives_compaction
+  )
+
+
+def _latest_goal(
+  entries: Iterable[agent_pb2.AgentMessage],
+) -> agent_pb2.ExtensionRecord | None:
+  for entry in entries:
+    if _is_goal(entry):
+      return entry.extension
+    if entry.HasField('context_window'):
+      return _latest_goal(reversed(entry.context_window.compaction.recent))
+  return None
+
+
+def _goal_label(record: agent_pb2.ExtensionRecord) -> str:
+  fields = record.data.fields
+  if 'objective' not in fields:
+    return 'Goal cleared.'
+  return f'Goal · {fields["status"].string_value.lower()}: {fields["objective"].string_value}'
+
+
 def _render_entry(
   entry: agent_pb2.AgentMessage,
   view_mode: _actions.ViewMode,
@@ -114,6 +140,14 @@ def _render_entry(
   compact = view_mode is _actions.ViewMode.DEFAULT
   focus = view_mode is _actions.ViewMode.FOCUS
   kind = entry.WhichOneof('payload')
+  if _is_goal(entry):
+    label = _goal_label(entry.extension)
+    reason = entry.extension.data.fields.get('reason')
+    return _rendering.context_display_text(
+      f'{label} — {reason.string_value}'
+      if reason and reason.string_value
+      else label
+    )
   if kind == 'log':
     return _rendering.log_text(entry.log.level, entry.log.text)
   if kind == 'fork':
@@ -191,6 +225,7 @@ class Transcript:
     self._skill_names = skill_names
     self._get_rewind_entry_id = get_rewind_entry_id
     self._entries: list[agent_pb2.AgentMessage] = []
+    self._goal: agent_pb2.ExtensionRecord | None = None
     self._replayed: list[agent_pb2.AgentMessage] = []
     self._decorations: list[tuple[int, _console.RenderableType, bool]] = []
     self._group_breaks: set[int] = set()
@@ -216,6 +251,7 @@ class Transcript:
         entry.HasField('chat')
         and entry.chat.WhichOneof('message') in ('user', 'assistant', 'tool')
       )
+      or _is_goal(entry)
       or entry.HasField('task_result')
       or (
         entry.HasField('context_window')
@@ -244,7 +280,30 @@ class Transcript:
     if snapshot is None:
       return False
     self._entries.append(snapshot)
+    if _is_goal(snapshot) or snapshot.HasField('context_window'):
+      self._goal = _latest_goal((snapshot,))
     return True
+
+  def goal_header(self, conversation_id: str) -> str:
+    if (
+      self._goal is None
+      or 'sessionId' not in self._goal.data.fields
+      or self._goal.data.fields['sessionId'].string_value != conversation_id
+    ):
+      return ''
+    return ' '.join(_rendering.strip_ansi(_goal_label(self._goal)).split())
+
+  def goal_status(self, conversation_id: str) -> str:
+    """Inspect the retained state without submitting another input."""
+    header = self.goal_header(conversation_id)
+    if not header or self._goal is None:
+      return 'No goal set. Use /goal <objective>. Example: /goal Fix the failing tests.'
+    reason = self._goal.data.fields.get('reason')
+    return (
+      f'{header} — {reason.string_value}'
+      if reason and reason.string_value
+      else header
+    )
 
   def extend(self, entries: Iterable[agent_pb2.AgentMessage]) -> None:
     """Append durable entries to the active transcript."""
@@ -300,6 +359,7 @@ class Transcript:
   def adopt_replayed(self) -> None:
     """Replace the active transcript with the completed replay."""
     self._entries, self._replayed = self._replayed, []
+    self._goal = _latest_goal(reversed(self._entries))
     self._record_ids, self._replay_ids = self._replay_ids, {}
     self._group_breaks.clear()
     self._presentation = None
@@ -307,6 +367,7 @@ class Transcript:
   def clear_history(self) -> None:
     """Discard all active transcript entries and decorations."""
     self._entries.clear()
+    self._goal = None
     self._record_ids.clear()
     self._decorations.clear()
     self._group_breaks.clear()
@@ -418,6 +479,8 @@ class Transcript:
   def _visible_entry(self, entry: agent_pb2.AgentMessage) -> bool:
     """Classify record visibility before either lazy or immediate projection."""
     match entry.WhichOneof('payload'):
+      case 'extension':
+        return _is_goal(entry)
       case 'log' | 'fork':
         return True
       case 'context_window':

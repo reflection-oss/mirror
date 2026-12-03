@@ -455,6 +455,93 @@ async def test_service_call_context_is_not_taken_from_tool_arguments() -> None:
     await registry.close()
 
 
+class _RefusingTransport:
+  def __init__(self, code: grpc.StatusCode, details: str) -> None:
+    self.code = code
+    self.details = details
+    self.attempts = 0
+
+  async def connect(
+    self,
+    host_tools: Sequence[host_tools.ToolDefinition] = (),
+    *,
+    attachment: agent_pb2.ClientMessage | None = None,
+  ) -> rpc_client.Connection:
+    del host_tools, attachment
+    self.attempts += 1
+    raise grpc.aio.AioRpcError(self.code, details=self.details)
+
+  async def close(self) -> None:
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  ('code', 'details', 'attempts', 'error'),
+  [
+    (
+      grpc.StatusCode.RESOURCE_EXHAUSTED,
+      'remote startup limit reached',
+      10,
+      rpc_client.AttachmentLost,
+    ),
+    (
+      grpc.StatusCode.UNAVAILABLE,
+      'session stopped; no automatic restart or replay of commands',
+      1,
+      grpc.aio.AioRpcError,
+    ),
+    (
+      grpc.StatusCode.RESOURCE_EXHAUSTED,
+      'message too large',
+      1,
+      grpc.aio.AioRpcError,
+    ),
+    (grpc.StatusCode.PERMISSION_DENIED, 'denied', 1, grpc.aio.AioRpcError),
+  ],
+)
+async def test_initial_admission_retry_is_bounded_and_only_transient(
+  code: grpc.StatusCode,
+  details: str,
+  attempts: int,
+  error: type[Exception],
+) -> None:
+  transport = _RefusingTransport(code, details)
+  loop = asyncio.get_running_loop()
+  with freezegun.freeze_time('2000-01-01', ignore=['grpc']) as clock:
+    client = rpc_client.Client(
+      transport,
+      'session',
+      on_message=lambda _: None,
+      on_error=lambda _: asyncio.sleep(0),
+      on_startup_retry=lambda _: loop.call_soon(clock.tick, 5.5),
+    )
+    with pytest.raises(error, match=details):
+      await client.start(replay=False)
+  assert transport.attempts == attempts
+
+
+@pytest.mark.asyncio
+async def test_cancelling_initial_admission_stops_retrying() -> None:
+  retrying = asyncio.Event()
+  transport = _RefusingTransport(
+    grpc.StatusCode.RESOURCE_EXHAUSTED, 'live session limit reached'
+  )
+  client = rpc_client.Client(
+    transport,
+    'session',
+    on_message=lambda _: None,
+    on_error=lambda _: asyncio.sleep(0),
+    on_startup_retry=lambda _: retrying.set(),
+  )
+  startup = asyncio.create_task(client.start(replay=False))
+  await retrying.wait()
+  startup.cancel()
+  with pytest.raises(asyncio.CancelledError):
+    await startup
+  assert transport.attempts == 1
+
+
 class _ChannelTransport:
   def __init__(
     self,
@@ -868,6 +955,26 @@ def test_fast_speed_requests_priority_without_changing_reasoning(
   assert json.loads(inference.extra_body) == {'service_tier': 'priority'}
   assert inference.reasoning_effort == 'high'
   assert rpc_client.inference_speed(inference) == 'fast'
+
+
+def test_remote_endpoint_model_sends_its_endpoint_url() -> None:
+  url = 'https://t6.crusoe-h200.i.example.test/v1'
+  configuration = rpc_client.WorkerConfiguration(
+    {
+      'model': 't6-served',
+      'remote_model_api': 'openai-chat-completions',
+      'remote_model_base_url': url,
+    },
+    cwd=pathlib.Path('/workspace'),
+  )
+
+  inference = configuration.inference_config('t6-served', '', remote=True)
+
+  assert (inference.model, inference.api, inference.base_url) == (
+    't6-served',
+    'openai-chat-completions',
+    url,
+  )
 
 
 @pytest.mark.parametrize('remote', [False, True])

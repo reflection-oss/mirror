@@ -342,7 +342,7 @@ fn user_prompt(entry: &AgentMessage) -> Option<&UserMessage> {
     }
 }
 
-fn read_connection(database: &Path) -> Result<Option<Connection>, StoreError> {
+pub(super) fn read_connection(database: &Path) -> Result<Option<Connection>, StoreError> {
     match database.try_exists() {
         Ok(false) => return Ok(None),
         Ok(true) => {}

@@ -12,7 +12,7 @@ class Options:
   system_prompt: str | None = None
 
 
-def builtins() -> tuple[str, ...]:
+def builtins(*, goals: bool = False) -> tuple[str, ...]:
   """Return the built-in names; integration tests enforce parity with Rust.
 
   Memory and MCP tools are present only when their session capabilities are
@@ -35,4 +35,4 @@ def builtins() -> tuple[str, ...]:
     'mcp_search',
     'mcp_describe',
     'mcp_call',
-  )
+  ) + (('update_goals',) if goals else ())

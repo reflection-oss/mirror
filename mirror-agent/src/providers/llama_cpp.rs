@@ -681,7 +681,7 @@ mod tests {
     use crate::providers::{
         CompletionRequest, Llm, ModelApi, ModelProvider, ModelProviderConfig, StreamEvent,
     };
-    use crate::tools::web_test_server::{TestResponse, TestServer};
+    use crate::tools::web::web_test_server::{TestResponse, TestServer};
 
     fn router() -> TestResponse {
         TestResponse::json(200, json!({"role": "router", "models_autoload": false}))
@@ -752,6 +752,7 @@ mod tests {
         };
         let provider = ModelProvider::new(config, None).await.expect("provider");
         let request = CompletionRequest {
+            metadata: None,
             messages: vec![],
             tools: vec![],
             max_tokens: Some(100),

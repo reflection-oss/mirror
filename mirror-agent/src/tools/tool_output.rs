@@ -87,6 +87,7 @@ impl ToolOutput {
             exit_code: self.exit_code,
             tool_duration_seconds: self.duration.map(|duration| duration.as_secs_f64()),
             timed_out: self.timed_out,
+            ..MetadataRecord::default()
         })
     }
 }

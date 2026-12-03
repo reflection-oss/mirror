@@ -331,6 +331,15 @@ def defaults(
         ('c-v',), actions.ComposerPasteImage(), ~filters.vi_navigation_mode
       )
     )
+  if current.activity.busy and not modal_active:
+    # Only while a turn runs: idle, some terminals send this chord for a newline.
+    bindings.append(
+      Binding(
+        ('escape', 'enter'),
+        actions.ComposerSubmit(follow_up=True),
+        ~filters.vi_mode,
+      )
+    )
   if not modal_active:
     # Alt+L, and Cmd+L where the terminal reports it (as Alt+Ctrl+L). An
     # Escape-prefixed chord would delay vi mode's lone Escape, so vi skips it.

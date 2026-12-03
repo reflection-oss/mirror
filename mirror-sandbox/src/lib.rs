@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod command_rpc;
+mod command_start;
 mod grpc_connection;
 mod guest_profile;
 mod image_sandbox_provider;
@@ -14,6 +15,7 @@ mod sandboxd_session;
 mod sandboxd_stream;
 
 pub use command_rpc::*;
+pub use command_start::*;
 pub use grpc_connection::*;
 pub use guest_profile::*;
 pub use image_sandbox_provider::*;

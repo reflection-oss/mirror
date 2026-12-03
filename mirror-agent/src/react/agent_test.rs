@@ -99,7 +99,14 @@ fn user_entry(content: &str, id: &str) -> AgentMessage {
 
 fn execution_context() -> ExecutionContext {
     let (_manager, tasks, _task_events, _task_runner) = TaskManager::new();
-    ExecutionContext::new(AgentApprovalMode::Auto, None, tasks, None, None, Vec::new())
+    ExecutionContext::new(
+        AgentApprovalMode::Bypass,
+        None,
+        tasks,
+        None,
+        None,
+        Vec::new(),
+    )
 }
 
 #[tokio::test]
@@ -233,7 +240,7 @@ async fn initialize_prewarms_the_model_with_the_new_context() {
     let tool_executor = DirectToolExecutor::new(vec![Arc::new(crate::tools::WebSearchTool::new(
         Box::new(|selection| {
             Ok(Box::new(
-                crate::tools::web_test_provider::MemoryWebProvider(selection),
+                crate::tools::web::web_test_provider::MemoryWebProvider(selection),
             ))
         }),
     ))])
@@ -342,6 +349,85 @@ async fn compaction_keeps_only_the_active_window_resident() {
     let (stored, _) = context.history(0, 1000).await.expect("stored history");
     assert!(stored.len() > resident.len());
     assert_eq!(stored[stored.len() - resident.len()..], resident[..]);
+}
+
+#[tokio::test]
+async fn late_personal_snapshot_applies_only_at_the_next_compaction() {
+    let tools = DirectToolExecutor::new(Vec::new());
+    let active =
+        tokio::sync::watch::channel(crate::system_prompt::ResolvedInstructions::default()).0;
+    let base = SystemPromptConfig {
+        custom_prompt: Some("system".into()),
+        resolved: Some(Default::default()),
+        ..Default::default()
+    };
+    let refresh = crate::system_prompt::CompactionRefresh::new(base.clone(), active.clone());
+    let mut agent = ReactAgent::new(
+        ScriptedModel {
+            replies: vec![],
+            calls: Default::default(),
+            truncated: false,
+            overflow: false,
+        },
+        test_provider(4_000).await,
+        None,
+        SummaryCompactorFactory,
+        &tools,
+        base,
+        ReactAgentConfig {
+            max_tokens: 500,
+            ..Default::default()
+        },
+    )
+    .expect("agent");
+    agent.compaction_refresh = Some(refresh.clone());
+    let mut store = InMemoryStore::default();
+    let mut entries = vec![window_entry()];
+    store
+        .append("session", 0, &mut entries)
+        .await
+        .expect("seed");
+    let (mut context, _events) =
+        ReactContext::new("session", entries, Box::new(store), execution_context());
+    agent
+        .compact_now(&mut context, &tools)
+        .await
+        .expect("compact without a daemon");
+    refresh
+        .stage(mirror_protocol::PersonalContext {
+            personal_instructions: vec![mirror_protocol::InstructionFile {
+                source: "~/.mirror/AGENTS.md".into(),
+                content: "New guidance".into(),
+            }],
+            skills: vec![mirror_protocol::PersonalSkill {
+                name: "plan".into(),
+                description: "Plan".into(),
+                body: "New skill body".into(),
+                ..Default::default()
+            }],
+        })
+        .expect("stage late upload");
+    assert_eq!(context.system_prompt().expect("unchanged prompt"), "system");
+    assert!(active.borrow().skills.is_empty());
+    agent
+        .compact_now(&mut context, &tools)
+        .await
+        .expect("consume pending update");
+    assert!(context
+        .system_prompt()
+        .expect("new prompt")
+        .contains("New guidance"));
+    assert_eq!(active.borrow().skills[0].body, "New skill body");
+    assert_matches!(&context.entries()[0].payload, Some(agent_message::Payload::ContextWindow(w)) if w.refreshed_context.as_ref().is_some_and(|s| s.skills[0].body == "New skill body"));
+    refresh
+        .stage(Default::default())
+        .expect("delete personal files");
+    agent
+        .compact_now(&mut context, &tools)
+        .await
+        .expect("apply deletions");
+    assert_eq!(context.system_prompt().expect("cleared prompt"), "system");
+    assert!(active.borrow().skills.is_empty());
 }
 
 #[tokio::test]

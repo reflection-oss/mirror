@@ -19,6 +19,7 @@ from prompt_toolkit.application import run_in_terminal
 from rich import console as _console
 
 from mirror.cli import rendering as _rendering
+from mirror.cli import state as _state
 from mirror.cli import themes
 
 # Synchronized output: terminals that know these hold back the frames in
@@ -120,6 +121,38 @@ async def open_url(url: str) -> None:
     await asyncio.to_thread(os.waitpid, pid, 0)
   else:
     await run_in_terminal(lambda: webbrowser.open(url))
+
+
+class ProgramStatus(enum.Enum):
+  """OSC 7501 root record fields; never include conversation or tool content."""
+
+  IDLE = 'idle'
+  WORKING = 'working'
+  PERMISSION = 'blocked:kind=permission'
+  AUTH = 'blocked:kind=auth'
+  QUESTION = 'blocked:kind=question'
+  DONE = 'done'
+  ERROR = 'error'
+
+
+def program_status(state: _state.State) -> ProgramStatus:
+  """Report the current wait or activity ahead of the previous turn's result."""
+  if state.lifecycle.failure is not None:
+    return ProgramStatus.ERROR
+  if state.secret.active:
+    return ProgramStatus.AUTH
+  if (
+    state.approval.request or state.drop_confirmation or state.rewind.confirming
+  ):
+    return ProgramStatus.PERMISSION
+  if state.activity.busy:
+    return ProgramStatus.WORKING
+  if not state.session.replaying:
+    if state.turn.outcome == 'failed':
+      return ProgramStatus.ERROR
+    if state.turn.outcome == 'completed':
+      return ProgramStatus.DONE
+  return ProgramStatus.IDLE
 
 
 class TerminalClear(enum.Enum):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import concurrent.futures
 import contextlib
 import contextvars
@@ -297,6 +298,33 @@ def test_remote_endpoint_defaults_from_environment(
   assert args.remote_insecure is False
 
 
+@pytest.mark.parametrize(
+  'remote_args',
+  [
+    [],
+    ['--remote'],
+    ['--remote-insecure'],
+    ['--remote-endpoint=gateway.invalid:443'],
+  ],
+)
+def test_acp_extension_distinguishes_gateway_default_from_remote_flags(
+  tmp_path: pathlib.Path,
+  monkeypatch: pytest.MonkeyPatch,
+  remote_args: list[str],
+) -> None:
+  (tmp_path / 'extension.py').touch()
+  monkeypatch.setenv('MIRROR_REMOTE_ENDPOINT', 'default.invalid:443')
+  monkeypatch.setattr(
+    sys, 'argv', ['mirror', 'acp', '--extension', str(tmp_path), *remote_args]
+  )
+  if remote_args:
+    with pytest.raises(SystemExit):
+      cli_main._parse_args()
+  else:
+    args = cli_main._parse_args()
+    assert not args.remote and args.remote_endpoint == 'default.invalid:443'
+
+
 def test_configured_endpoint_without_api_selects_chat_completions(
   monkeypatch: pytest.MonkeyPatch,
   tmp_path: pathlib.Path,
@@ -380,15 +408,22 @@ class _EchoDaemon(
 ):
   """Private daemon endpoint for UI tests; no subprocess owns an agent."""
 
-  def __init__(self) -> None:
+  def __init__(self, address: str) -> None:
+    self.address = address
+    self.directory_requests: queue.Queue[
+      tuple[str, concurrent.futures.Future[bool]]
+    ] = queue.Queue()
     self.workspaces: dict[str, daemon_pb2.Workspace] = {}
     self.attachments: dict[str, str] = {}
     self.history: list[agent_pb2.AgentMessage] = []
+    self.attachment_events: tuple[agent_pb2.SessionMessage, ...] = ()
     self.execution_host = True
     self.remote_endpoints: dict[str, str] = {}
     self.requests: list[daemon_pb2.AttachWorkspaceRequest] = []
     self.closed: list[str] = []
     self.error: str | None = None
+    self.startup_error: str | None = None
+    self.daemon_info: daemon_pb2.GetDaemonInfoResponse | None = None
     self.process_output: bytes | None = None
     self.processes: list[daemon_pb2.ExecRequest] = []
     self.inference_updates: queue.Queue[agent_pb2.InferenceConfig] = (
@@ -396,6 +431,18 @@ class _EchoDaemon(
     )
     self.create_allowed = threading.Event()
     self.create_allowed.set()
+
+  def ResolveDirectory(  # noqa: N802, generated RPC name
+    self,
+    request: daemon_pb2.ResolveDirectoryRequest,
+    context: grpc.ServicerContext,
+  ) -> daemon_pb2.ResolveDirectoryResponse:
+    del context
+    exists = concurrent.futures.Future[bool]()
+    self.directory_requests.put((request.path, exists))
+    return daemon_pb2.ResolveDirectoryResponse(
+      directory=request.path, exists=exists.result(timeout=5)
+    )
 
   def GetPromptHistory(
     self,
@@ -449,6 +496,16 @@ class _EchoDaemon(
     )
     return daemon_pb2.CreateWorkspaceResponse(workspace=record)
 
+  def GetDaemonInfo(  # noqa: N802, generated RPC name
+    self,
+    request: daemon_pb2.GetDaemonInfoRequest,
+    context: grpc.ServicerContext,
+  ) -> daemon_pb2.GetDaemonInfoResponse:
+    del request
+    if self.daemon_info is None:
+      context.abort(grpc.StatusCode.UNIMPLEMENTED, 'unimplemented')
+    return self.daemon_info
+
   def AttachWorkspace(
     self,
     request: daemon_pb2.AttachWorkspaceRequest,
@@ -456,6 +513,10 @@ class _EchoDaemon(
   ) -> daemon_pb2.AttachWorkspaceResponse:
     if self.error is not None:
       context.abort(grpc.StatusCode.FAILED_PRECONDITION, self.error)
+    if self.startup_error is not None:
+      return daemon_pb2.AttachWorkspaceResponse(
+        startup_error=self.startup_error
+      )
     if request.workspace_id not in self.workspaces:
       context.abort(grpc.StatusCode.NOT_FOUND, 'unknown workspace')
     self.requests.append(request)
@@ -544,6 +605,7 @@ class _EchoDaemon(
       if request.HasField('set_inference_config'):
         self.inference_updates.put(request.set_inference_config)
       if request.WhichOneof('payload') is None:
+        yield from self.attachment_events
         for message in self.history:
           yield agent_pb2.SessionMessage(agent_message=message)
         yield agent_pb2.SessionMessage(
@@ -602,7 +664,7 @@ def echo_daemon(
     daemon.chmod(0o700)
     monkeypatch.setenv('MIRROR_TEST_BUNDLE', directory)
     monkeypatch.setenv('MIRROR_DAEMON_STATE_ROOT', directory)
-    service = _EchoDaemon()
+    service = _EchoDaemon(address)
     server = grpc.server(executor)
     daemon_pb2_grpc.add_DaemonRPCServicer_to_server(service, server)
     agent_pb2_grpc.add_AgentRPCServicer_to_server(service, server)
@@ -747,24 +809,23 @@ class _RemoteMirror(mirror_pb2_grpc.MirrorRPCServicer):
 
 class _RemoteRuntime(mirror_pb2_grpc.MirrorRuntimeServicer):
   def __init__(self, *, release: asyncio.Event | None = None) -> None:
-    self.escalated: list[str] = []
+    self.granted: list[str] = []
     self.requested = asyncio.Event()
     self.release = release
 
-  async def EscalateSession(  # noqa: N802, generated RPC name
+  async def GrantOnBehalf(  # noqa: N802, generated RPC name
     self,
-    request: mirror_pb2.EscalateSessionRequest,
+    request: mirror_pb2.GrantOnBehalfRequest,
     context: grpc.aio.ServicerContext[
-      mirror_pb2.EscalateSessionRequest, mirror_pb2.EscalateSessionResponse
+      mirror_pb2.GrantOnBehalfRequest, mirror_pb2.GrantOnBehalfResponse
     ],
-  ) -> mirror_pb2.EscalateSessionResponse:
+  ) -> mirror_pb2.GrantOnBehalfResponse:
     del context
     self.requested.set()
     if self.release is not None:
       await self.release.wait()
-    if request.escalated:
-      self.escalated.append(request.session_id)
-    return mirror_pb2.EscalateSessionResponse()
+    self.granted.append(request.session_id)
+    return mirror_pb2.GrantOnBehalfResponse()
 
 
 def _repl(
@@ -773,8 +834,10 @@ def _repl(
   output: _output_base.Output | None = None,
   workspace_path: pathlib.Path | None = None,
   metadata: daemon_client.Client | None = None,
+  daemon_host: str = '',
   create_session: bool = False,
   remote_endpoint: str | None = None,
+  configured_remote_endpoint: str | None = None,
   remote_secure: bool = True,
   remote_workspace: mirror_pb2.Workspace | None = None,
   extension_registry: extension.ExtensionRegistry | None = None,
@@ -824,6 +887,7 @@ def _repl(
       _worker_command(),
       {
         'workspace_id': conversation_id,
+        'daemon_host': daemon_host,
         'conversation_id': conversation_id,
         'model': model,
         'model_api': None,
@@ -861,6 +925,7 @@ def _repl(
         prompt_history=mock.Mock(return_value=[]),
       ),
       remote_endpoint=remote_endpoint,
+      configured_remote_endpoint=configured_remote_endpoint,
       remote_secure=remote_secure,
       local_runtime=local_runtime,
       exit_on_worker_failure=exit_on_worker_failure,
@@ -901,6 +966,43 @@ def test_repl_uses_120_hz_redraw_cap_and_30_hz_activity_animation() -> None:
 
   repl.dispatch(_actions.TurnFinished())
   assert app.refresh_interval == pytest.approx(0.1)
+
+
+@pytest.mark.asyncio
+async def test_program_status_reports_live_turn_outcomes() -> None:
+  repl = _repl()
+  status = repl._app.program_status
+  assert status is not None
+  try:
+    repl._handle_message(_turn_completed())
+    repl.dispatch(_actions.SetReplaying(False))
+    assert status() is _terminal_mod.ProgramStatus.IDLE
+    repl.dispatch(_actions.TurnStarted())
+    assert status() is _terminal_mod.ProgramStatus.WORKING
+    repl.dispatch(
+      _actions.ApprovalRequested(_actions.ApprovalRequest('call', 'bash', '{}'))
+    )
+    assert status() is _terminal_mod.ProgramStatus.PERMISSION
+    repl.dispatch(_actions.ClearApproval('call'))
+    assert status() is _terminal_mod.ProgramStatus.WORKING
+    repl._handle_message(_turn_completed())
+    assert status() is _terminal_mod.ProgramStatus.DONE
+    repl.dispatch(_actions.TurnStarted())
+    repl._handle_message(
+      _runtime(
+        agent_pb2.RuntimeDelta(turn_error=agent_pb2.TurnError(message='failed'))
+      )
+    )
+    repl._handle_message(_turn_completed())
+    assert status() is _terminal_mod.ProgramStatus.ERROR
+    repl.dispatch(_actions.TurnStarted())
+    repl._handle_message(
+      _runtime(agent_pb2.RuntimeDelta(turn_interrupted=empty_pb2.Empty()))
+    )
+    repl._handle_message(_turn_completed())
+    assert status() is _terminal_mod.ProgramStatus.IDLE
+  finally:
+    await repl.close()
 
 
 def test_exit_hint_uses_continue() -> None:
@@ -2144,7 +2246,7 @@ async def test_remote_start_preserves_input_submitted_during_creation(
 
 
 @pytest.mark.asyncio
-async def test_escalated_session_is_escalated_after_creation_before_attaching(
+async def test_act_for_me_session_is_granted_after_creation_before_attaching(
   tmp_path: pathlib.Path,
 ) -> None:
   remote = _RemoteEcho()
@@ -2165,7 +2267,7 @@ async def test_escalated_session_is_escalated_after_creation_before_attaching(
     remote_secure=False,
   )
   repl._worker_configuration = repl._worker_configuration.updated({
-    'escalate_session': True,
+    'act_for_me': True,
   })
   startup = asyncio.create_task(repl._start_worker(replay=True))
   try:
@@ -2183,13 +2285,13 @@ async def test_escalated_session_is_escalated_after_creation_before_attaching(
     await repl._shutdown_worker()
     await server.stop(0)
 
-  assert runtime.escalated == ['conv-1']
+  assert runtime.granted == ['conv-1']
   assert first.WhichOneof('payload') == 'set_inference_config'
-  assert repl._worker_configuration.values.get('escalate_session') is False
+  assert repl._worker_configuration.values.get('act_for_me') is False
 
 
 @pytest.mark.asyncio
-async def test_resumed_escalated_session_is_escalated_in_its_own_tab() -> None:
+async def test_resumed_act_for_me_session_is_granted_in_its_own_tab() -> None:
   remote = _RemoteEcho()
   mirror = _RemoteMirror([])
   runtime = _RemoteRuntime()
@@ -2205,7 +2307,7 @@ async def test_resumed_escalated_session_is_escalated_in_its_own_tab() -> None:
     remote_secure=False,
   )
   repl._worker_configuration = repl._worker_configuration.updated({
-    'escalate_session': True,
+    'act_for_me': True,
   })
   try:
     await repl._start_worker(replay=True)
@@ -2214,7 +2316,7 @@ async def test_resumed_escalated_session_is_escalated_in_its_own_tab() -> None:
     await server.stop(0)
 
   assert mirror.start_requests == []
-  assert runtime.escalated == ['conv-1']
+  assert runtime.granted == ['conv-1']
 
 
 @pytest.mark.asyncio
@@ -5294,7 +5396,7 @@ async def test_activity_resumes_after_assistant_message_before_turn_finishes(
       _stream_final({'role': 'assistant', 'content': 'Let me check that.'})
     )
     assert repl._state.activity.busy
-    assert 'Working' in _fragments_text(_render_activity(repl))
+    assert 'Waiting for response' in _fragments_text(_render_activity(repl))
 
     repl._handle_message(_turn_completed())
     assert not repl._state.activity.busy
@@ -5316,10 +5418,10 @@ async def test_activity_resumes_when_reasoning_follows_streamed_content(
   )
   try:
     repl._handle_message(_stream_content('Let me check that.'))
-    assert 'Working' in _fragments_text(_render_activity(repl))
+    assert 'Generating' in _fragments_text(_render_activity(repl))
     repl._handle_message(_stream_reasoning('Considering the next step.'))
     assert repl._state.activity.busy
-    assert 'Working' in _fragments_text(_render_activity(repl))
+    assert 'Reasoning' in _fragments_text(_render_activity(repl))
 
     repl._handle_message(
       _stream_final({
@@ -5347,11 +5449,13 @@ async def test_activity_stays_visible_after_streamed_commentary(
     _actions.TurnStarted(),
   )
   try:
-    assert 'Working' in _fragments_text(_render_activity(repl))
+    assert 'Waiting for response' in _fragments_text(_render_activity(repl))
+    repl._handle_message(_stream_reasoning('Considering the next step.'))
+    assert 'Reasoning' in _fragments_text(_render_activity(repl))
     repl._handle_message(_stream_content('Let me check that.'))
 
     assert repl._state.activity.busy
-    assert 'Working' in _fragments_text(_render_activity(repl))
+    assert 'Generating' in _fragments_text(_render_activity(repl))
   finally:
     await repl.close()
 
@@ -5393,36 +5497,39 @@ async def test_activity_stays_visible_before_tool_arguments_are_displayable(
       displayed = '\n'.join(_screen_lines(terminal.getvalue(), rows=16))
 
       assert repl._state.activity.busy
-      assert 'Working' in displayed, displayed
+      assert 'Generating' in displayed, displayed
     finally:
       await repl.close()
 
 
-def test_stream_partial_content_preserves_thinking_status() -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  'message, label',
+  [
+    (_stream_reasoning('still thinking'), 'Reasoning'),
+    (_stream_content('Hello'), 'Generating'),
+    (_stream_refusal('Cannot do that'), 'Generating'),
+  ],
+)
+async def test_stream_partial_shows_model_phase(
+  message: agent_pb2.SessionMessage, label: str
+) -> None:
   repl = _repl()
   repl.dispatch(_actions.TurnStarted())
-  repl.dispatch(_actions.SetStatus('thinking…'))
-  repl._handle_message(_stream_reasoning('still thinking'))
-  assert repl._state.activity.status == 'thinking…'
-
-  # Separate streams avoid scheduling a reasoning-handoff task outside an event loop.
-  writing = _repl()
-  writing.dispatch(_actions.TurnStarted())
-  writing.dispatch(_actions.SetStatus('thinking…'))
-  writing._handle_message(_stream_content('Hello'))
-  assert writing._state.activity.status == 'thinking…'
-  assert 'Working' in _fragments_text(_render_activity(writing))
+  repl._handle_message(message)
+  repl._handle_message(_stream_content(''))
+  repl._handle_message(_stream_tool_call(index=0))
+  assert label in _fragments_text(_render_activity(repl))
+  await _settle(repl)
 
 
 @pytest.mark.asyncio
-async def test_stream_partial_tool_call_shows_pending_and_running_tool() -> (
-  None
-):
+async def test_stream_partial_tool_call_generates_before_running() -> None:
   repl = _repl()
   repl.dispatch(_actions.TurnStarted())
   repl.dispatch(_actions.SetStatus('thinking…'))
   repl._handle_message(_stream_tool_call(index=0, name='write'))
-  assert repl._state.activity.status == 'running tool…'
+  assert 'Generating' in _fragments_text(_render_activity(repl))
   assert _pending_call_hints(repl) == (('write', '', 'tool'),)
   assert _pending.rows(repl._state) > 0
 
@@ -5431,8 +5538,8 @@ async def test_stream_partial_tool_call_shows_pending_and_running_tool() -> (
   )
   assert _pending_call_hints(repl) == (('write', 'a.py', 'tool'),)
   activity = ''.join(text for _, text in _render_activity(repl))
-  assert 'Working' in activity
-  assert 'thinking' not in activity
+  assert 'Generating' in activity
+  assert 'Working' not in activity
 
   # stream_final replaces the live placeholder with the durable parked call.
   repl._handle_message(
@@ -5457,6 +5564,7 @@ async def test_stream_partial_tool_call_shows_pending_and_running_tool() -> (
   assert _running_call_ids(repl) == ('c1',)
   assert _pending_call_hints(repl) == ()
   assert repl._state.activity.status == 'running tool…'
+  assert 'Working' in _fragments_text(_render_activity(repl))
   assert repl._stream_pane.pane_height == 0
   await _settle(repl)
 
@@ -5532,7 +5640,7 @@ def test_stream_aborted_clears_pending_tool_call() -> None:
   repl._handle_message(_stream_aborted())
 
   assert _pending_call_hints(repl) == ()
-  assert repl._state.activity.status == 'thinking…'
+  assert 'Waiting for response' in _fragments_text(_render_activity(repl))
 
 
 def test_streaming_edit_gutter_has_consistent_terminal_width() -> None:
@@ -6596,6 +6704,30 @@ async def test_startup_reports_worker_error(echo_daemon: _EchoDaemon) -> None:
   output = repl._terminal.console.export_text()
   assert 'could not start agent worker' in output
   assert 'missing Codex login' in output
+
+
+@pytest.mark.asyncio
+async def test_startup_mismatch_offers_daemon_restart(
+  echo_daemon: _EchoDaemon,
+) -> None:
+  echo_daemon.startup_error = 'agent startup failed'
+  echo_daemon.daemon_info = daemon_pb2.GetDaemonInfoResponse(
+    application_version='0.3540.1',
+    installation_id='older-daemon-digest',
+  )
+  with (
+    _input_defaults.create_pipe_input() as pipe,
+    _current.create_app_session(input=pipe, output=_output_base.DummyOutput()),
+  ):
+    repl = _repl(exit_on_worker_failure=False)
+    try:
+      await asyncio.wait_for(repl.start(), timeout=10)
+      assert repl._state.lifecycle.suggest_daemon_restart
+      assert repl._state.selector.id == 'daemon-restart'
+      assert repl._state.selector.selector is not None
+      assert '0.3540.1' in str(repl._state.selector.selector.header)
+    finally:
+      await repl.close()
 
 
 @pytest.mark.parametrize('newline', ['\x1b[13;2u', '\x1b[27;2;13~', '\\\r'])
@@ -8482,6 +8614,101 @@ async def test_session_switch_replaces_the_visible_screen(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+  'prompt',
+  (
+    '/**\n * Return the retry delay.\n */\nfunction delay() { return 250; }',
+    '/* explain this */',
+  ),
+)
+async def test_submit_preserves_slash_prefixed_prompts(prompt: str) -> None:
+  repl = _repl()
+  repl.dispatch(_actions.TurnStarted())
+  repl._input.text = prompt
+
+  await _dispatch_and_wait(repl, _actions.ComposerSubmit())
+
+  assert repl._state.turn.queued == (prompt,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('remote_endpoint', (None, 'gateway.example:443'))
+async def test_submit_directory_prompt_from_the_cli_host(
+  tmp_path: pathlib.Path, remote_endpoint: str | None
+) -> None:
+  root_directory = pathlib.Path(*tmp_path.parts[:2])
+  prompt = f'{root_directory} holds our cache. How should we clean it up?'
+  repl = _repl(remote_endpoint=remote_endpoint)
+  repl.dispatch(_actions.TurnStarted())
+  repl._input.text = prompt
+  await _dispatch_and_wait(repl, _actions.ComposerSubmit())
+  assert repl._state.turn.queued == (prompt,)
+
+
+@pytest_asyncio.fixture
+async def ssh_repl(echo_daemon: _EchoDaemon) -> AsyncIterator[cli._Repl]:
+  client = daemon_client.Client(echo_daemon.address, remote_host='ssh.test')
+  repl = _repl(metadata=client, daemon_host='ssh.test')
+  try:
+    repl.dispatch(_actions.TurnStarted())
+    yield repl
+  finally:
+    await repl.close()
+    client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  ('path', 'exists'), [('/mirror-remote-only', True), ('/tmp', False)]
+)
+async def test_submit_ssh_directory_checks_daemon(
+  echo_daemon: _EchoDaemon, ssh_repl: cli._Repl, path: str, exists: bool
+) -> None:
+  prompt = f'{path} holds the cache'
+  ssh_repl._input.text = prompt
+  tasks = ssh_repl.dispatch(_actions.ComposerSubmit())
+  requested, response = await asyncio.to_thread(
+    echo_daemon.directory_requests.get, timeout=5
+  )
+  response.set_result(exists)
+  await asyncio.gather(*tasks)
+  assert requested == path
+  assert (prompt in ssh_repl._state.turn.queued) is exists
+
+
+@pytest.mark.asyncio
+async def test_ssh_directory_lookup_preserves_a_newer_draft(
+  echo_daemon: _EchoDaemon, ssh_repl: cli._Repl
+) -> None:
+  ssh_repl._input.text = '/mirror-remote-only holds the cache'
+  tasks = ssh_repl.dispatch(_actions.ComposerSubmit())
+  _, response = await asyncio.to_thread(
+    echo_daemon.directory_requests.get, timeout=5
+  )
+  ssh_repl._input.text = 'A different draft'
+  response.set_result(True)
+  await asyncio.gather(*tasks)
+  assert ssh_repl._input.text == 'A different draft'
+  assert ssh_repl._state.turn.queued == ()
+
+
+@pytest.mark.asyncio
+async def test_failed_ssh_directory_lookup_keeps_the_draft(
+  echo_daemon: _EchoDaemon, ssh_repl: cli._Repl
+) -> None:
+  prompt = '/mirror-remote-only holds the cache'
+  ssh_repl._input.text = prompt
+  tasks = ssh_repl.dispatch(_actions.ComposerSubmit())
+  _, response = await asyncio.to_thread(
+    echo_daemon.directory_requests.get, timeout=5
+  )
+  response.set_exception(OSError('synthetic connection failure'))
+  await asyncio.gather(*tasks)
+  assert ssh_repl._input.text == prompt
+  assert ssh_repl._state.turn.queued == ()
+
+
+@pytest.mark.asyncio
 async def test_slash_help_stays_local() -> None:
   """Slash output is emitted in-process; the worker must not see stdin."""
   with (
@@ -8520,6 +8747,25 @@ async def test_slash_quit_exits_the_app() -> None:
     pipe.send_text('/quit\r')
     await asyncio.wait_for(_run_repl(repl), timeout=10)
   assert repl._client is None
+
+
+@pytest.mark.asyncio
+async def test_startup_replays_history_after_session_metadata(
+  echo_daemon: _EchoDaemon,
+) -> None:
+  echo_daemon.attachment_events = (
+    agent_pb2.SessionMessage(tool_inventory=agent_pb2.ToolInventory()),
+    agent_pb2.SessionMessage(session_settings=agent_pb2.SessionSettings()),
+  )
+  record = _delta({'role': 'user', 'content': 'previous turn'}).agent_message
+  echo_daemon.history = [record]
+  repl = _repl(active=False)
+  try:
+    await repl.start()
+    assert repl._state.lifecycle.failure is None
+    assert repl.transcript_entries() == (record,)
+  finally:
+    await repl.close()
 
 
 @pytest.mark.asyncio
@@ -9843,6 +10089,7 @@ async def test_exploration_retains_detail_row_until_visible_text() -> None:
   assert _pending.rows(repl._state) == 2
   assert repl._state.tool_group is not None
   assert 'Checking the next file.' not in _ansi_text(repl._stream_pane.ansi())
+  assert 'Reasoning' in _fragments_text(_render_activity(repl))
   _start_calls(
     repl,
     [
@@ -9867,7 +10114,7 @@ async def test_exploration_retains_detail_row_until_visible_text() -> None:
 
   repl._handle_message(_stream_content('Here is the final answer.'))
   assert _pending.rows(repl._state) == 0
-  assert 'Working' in _fragments_text(_render_activity(repl))
+  assert 'Generating' in _fragments_text(_render_activity(repl))
   assert repl._state.activity.busy
   repl._handle_message(_turn_completed())
   assert _fragments_text(_render_activity(repl)).startswith('●  Worked for')
@@ -11742,7 +11989,7 @@ async def test_view_change_restores_committed_stream_reasoning(
   assert 'live answer' in _ansi_text(repl._stream_pane.ansi())
   assert repl._state.stream.preview == preview
   assert repl._state.activity.busy
-  assert repl._state.activity.status == 'thinking…'
+  assert 'Generating' in _fragments_text(_render_activity(repl))
 
   await _dispatch_and_wait(repl, _actions.CycleViewMode())
 
@@ -11933,14 +12180,15 @@ async def test_rerender_keeps_thinking_from_reasoning_content(
 
 
 def test_working_timer_runs_continuously_across_model_waits_and_tools(
-  monkeypatch: pytest.MonkeyPatch,
+  frozen_ui_time: freezegun_api.FrozenDateTimeFactory,
 ) -> None:
+  frozen_ui_time.move_to('1970-01-01 00:00:10')
   repl = _repl()
   repl.dispatch(_actions.TurnStarted(observed_at=10))
-  monkeypatch.setattr(_rendering.time, 'monotonic', lambda: 22)
+  frozen_ui_time.tick(12)
 
   fragments = _render_activity(repl)
-  assert 'Working · 12s' in _fragments_text(fragments)
+  assert 'Waiting for response · 12s' in _fragments_text(fragments)
 
   _start_calls(
     repl,
@@ -11953,17 +12201,18 @@ def test_working_timer_runs_continuously_across_model_waits_and_tools(
     ],
   )
   assert 'Exploring · 12s' in _fragments_text(_render_activity(repl))
-  repl.dispatch(_actions.SetStatus('thinking…'))
-  monkeypatch.setattr(_rendering.time, 'monotonic', lambda: 30)
-  assert 'Exploring · 20s' in _fragments_text(_render_activity(repl))
-  repl.dispatch(
-    _actions.ClearRunningToolCalls(), _actions.SetStatus('running tool…')
+  _handle(
+    repl,
+    _delta({'role': 'tool', 'tool_call_id': 'read-1', 'content': 'contents'}),
   )
-  assert 'Working · 20s' in _fragments_text(_render_activity(repl))
+  frozen_ui_time.tick(8)
+  assert 'Waiting for response · 20s' in _fragments_text(_render_activity(repl))
+  repl._handle_message(_stream_reasoning('Considering the result.'))
+  assert 'Reasoning · 20s' in _fragments_text(_render_activity(repl))
   repl.dispatch(_actions.TurnFinished())
   assert repl._state.activity.work_started is None
   repl.dispatch(_actions.TurnStarted(observed_at=30))
-  assert 'Working · 0s' in _fragments_text(_render_activity(repl))
+  assert 'Waiting for response · 0s' in _fragments_text(_render_activity(repl))
 
 
 @pytest.mark.asyncio
@@ -12021,7 +12270,9 @@ async def test_activity_accumulates_reported_output_across_tool_calls(
       {'role': 'assistant', 'content': 'next response'}, completion_tokens=1000
     )
   )
-  assert 'Working (1.5k tokens)' in _fragments_text(_render_activity(repl))
+  assert 'Waiting for response (1.5k tokens)' in _fragments_text(
+    _render_activity(repl)
+  )
   await _settle(repl)
 
 
@@ -12833,17 +13084,39 @@ class _PickerExtension(_StartupExtension):
             extension_id=self.id(),
           )
         ),
+        aliases=('tmp', '*pin', '*'),
       ),
     )
 
 
 @pytest.mark.asyncio
-async def test_extension_command_opens_searchable_picker() -> None:
+@pytest.mark.parametrize('alias', ('tmp', '*pin', '*'))
+async def test_registered_alias_wins_over_a_prompt(alias: str) -> None:
   registry = extension.ExtensionRegistry()
   await registry.register(_PickerExtension(), None)
   repl = _repl(extension_registry=registry)
   try:
-    await repl._run_slash('/choose')
+    repl._input.text = f'/{alias[:-1]}'
+    assert 'choose' in [
+      choice.name for choice in repl._state.completion.commands
+    ]
+    repl._input.text = f'/{alias} argument'
+    await _dispatch_and_wait(repl, _actions.ComposerSubmit())
+    assert '/choose does not accept arguments.' in _render_welcome_notices(repl)
+  finally:
+    await repl.close()
+    await registry.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('command', ('/choose', '/*pi'))
+async def test_extension_command_opens_searchable_picker(command: str) -> None:
+  registry = extension.ExtensionRegistry()
+  await registry.register(_PickerExtension(), None)
+  repl = _repl(extension_registry=registry)
+  try:
+    repl._input.text = command
+    await _dispatch_and_wait(repl, _actions.ComposerSubmit())
     assert repl._state.selector.active
     assert repl._app.layout.current_window is repl._input_window
   finally:
@@ -13343,6 +13616,52 @@ async def test_remote_model_switch_needs_no_local_sign_in(
 
 
 @pytest.mark.asyncio
+async def test_initial_sign_in_dispatches_remote_without_saving_a_key(
+  tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  monkeypatch.setenv('HOME', str(tmp_path))
+  monkeypatch.delenv('REFLECTION_API_KEY', raising=False)
+
+  class RemotePicker(_PickerExtension):
+    @override
+    def slash_commands(self) -> tuple[_commands.CommandDef, ...]:
+      return (dataclasses.replace(super().slash_commands()[0], name='remote'),)
+
+  registry = extension.ExtensionRegistry()
+  await registry.register(RemotePicker(), None)
+  with (
+    _input_defaults.create_pipe_input() as pipe,
+    _current.create_app_session(input=pipe, output=_output_base.DummyOutput()),
+  ):
+    repl = _repl(
+      configured_remote_endpoint='remote.example:443',
+      extension_registry=registry,
+    )
+    repl._worker_configuration = repl._worker_configuration.updated({
+      'api': 'reflection'
+    })
+    ready = asyncio.Event()
+    running = asyncio.create_task(repl._app.run_async(pre_run=ready.set))
+    await ready.wait()
+    try:
+      with _current.set_app(repl._app):
+        setup = asyncio.create_task(repl.ensure_api_key())
+        async with asyncio.timeout(3):
+          while repl._secret_input is None:
+            await asyncio.sleep(0)
+          pipe.send_text('/remote\r')
+          assert await setup
+        await repl.start()
+      assert repl._state.selector.id == 'test'
+      assert not cli._reflection.key_path().exists()
+    finally:
+      repl._app.exit()
+      await running
+      await repl.close()
+      await registry.close()
+
+
+@pytest.mark.asyncio
 async def test_initial_sign_in_can_choose_another_provider_before_worker_starts(
   tmp_path: pathlib.Path,
   monkeypatch: pytest.MonkeyPatch,
@@ -13396,11 +13715,12 @@ async def test_initial_sign_in_can_choose_another_provider_before_worker_starts(
       assert repl._state.selector.query == ''
       assert not cli._reflection.key_path().exists()
       assert repl._client is None
-      pipe.send_text('ChatGPT')
+      # Keep this onboarding test independent of account-backed catalogs.
+      pipe.send_text('Gemini')
 
       async def wait_for_search() -> None:
         while (
-          repl._state.selector.query != 'ChatGPT'
+          repl._state.selector.query != 'Gemini'
           or repl._state.selector.search_pending
         ):
           await asyncio.sleep(0)
@@ -13409,16 +13729,14 @@ async def test_initial_sign_in_can_choose_another_provider_before_worker_starts(
       pipe.send_text('\r')
 
       async def wait_for_models() -> None:
-        while repl._state.selector.id != 'codex-models':
+        while repl._state.selector.id != 'gemini-models':
           await asyncio.sleep(0)
 
       await asyncio.wait_for(wait_for_models(), timeout=3)
       pipe.send_text('\r')
       await asyncio.wait_for(starting, timeout=5)
-      assert repl.model_selection.api == 'openai-codex-responses'
-      assert echo_daemon.requests[-1].configuration.inference.api == (
-        'openai-codex-responses'
-      )
+      assert repl.model_selection.api == 'gemini'
+      assert echo_daemon.requests[-1].configuration.inference.api == 'gemini'
       assert repl._client is not None
       assert not cli._reflection.key_path().exists()
       assert not repl._state.selector.active
@@ -13904,13 +14222,13 @@ async def test_always_asking_request_ignores_remembered_approval(
   repl = _repl(approvals=tool_approvals.ToolApprovals(path))
   sent: list[agent_pb2.ClientMessage] = []
   repl._send_request = sent.append
-  repl._handle_message(_approval_requested('first', 'escalate'))
+  repl._handle_message(_approval_requested('first', 'request_on_behalf'))
   repl.dispatch(_actions.AcceptSelection(1))
   await _settle(repl)
   assert path.exists()
 
   repl._handle_message(
-    _approval_requested('repeat', 'escalate', always_ask=True)
+    _approval_requested('repeat', 'request_on_behalf', always_ask=True)
   )
   assert repl._state.approval.request is not None
   assert repl._state.approval.request.call_id == 'repeat'

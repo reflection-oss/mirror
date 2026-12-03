@@ -411,7 +411,7 @@ async def events(
     ):
       yield agent_pb2.SessionMessage(
         runtime_delta=agent_pb2.RuntimeDelta(
-          compaction_started=empty_pb2.Empty()
+          compaction_started=agent_pb2.CompactionStarted()
         )
       )
       await asyncio.sleep(delay * 5)

@@ -27,6 +27,15 @@ pub struct WorkspaceRecord {
 }
 
 impl WorkspaceRecord {
+    pub fn check_not_creating_worktree(&self) -> Result<(), Status> {
+        if self.workspace.is_worktree && self.workspace.state() == WorkspaceState::Provisioning {
+            return Err(Status::failed_precondition(
+                "worktree creation is still in progress",
+            ));
+        }
+        Ok(())
+    }
+
     /// All conversation identities retained by this workspace, including its current binding.
     pub fn sessions(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.workspace.session_id.as_str()).chain(

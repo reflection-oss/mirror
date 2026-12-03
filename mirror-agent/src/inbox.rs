@@ -4,6 +4,12 @@ use mirror_protocol::{agent_message, chat_record, AgentMessage, ChatRecord, User
 use crate::StoreError;
 
 pub trait Inbox: Send + Sync {
+    /// Attach the platform admission span to the input before it becomes durable.
+    fn record_input_origin(&self, _input: &mut AgentMessage) {}
+
+    /// Link this execution to a previously admitted input, possibly on another node.
+    fn link_input_origin(&self, _turn: &tracing::Span, _origin: &str) {}
+
     fn admit<'a>(
         &'a self,
         session_id: &'a str,
@@ -14,6 +20,16 @@ pub trait Inbox: Send + Sync {
         &'a self,
         session_id: &'a str,
     ) -> BoxFuture<'a, Result<Vec<AgentMessage>, StoreError>>;
+
+    /// Release an admitted input that no turn has consumed, so it is never
+    /// delivered. `false` when the input is unknown or already consumed.
+    fn withdraw<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _message_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async { Ok(false) })
+    }
 
     fn has_unfinished<'a>(
         &'a self,

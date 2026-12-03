@@ -254,6 +254,7 @@ mod tests {
         record.workspace.state = WorkspaceState::Provisioning as i32;
         record.workspace.kind = mirror_protocol::daemon::WorkspaceKind::Remote as i32;
         record.personal_context = Some(mirror_protocol::PersonalContext {
+            skills: Vec::new(),
             personal_instructions: vec![mirror_protocol::InstructionFile {
                 source: "~/.mirror/AGENTS.md".into(),
                 content: "Original instructions".into(),

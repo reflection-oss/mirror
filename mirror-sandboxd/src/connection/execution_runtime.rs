@@ -7,9 +7,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use mirror_sandbox::{
-    execute_event, run_command_response, run_command_result, CallOutcome, ExecuteEvent,
-    ExecuteRequest, ExecuteResponse, RunCommandRequest, RunCommandResponse, RunCommandResult,
-    RunCommandStart, CANCEL_ANSWER_TIMEOUT, MAX_DISPATCH_CALL_ID_BYTES, MAX_MESSAGE_BYTES,
+    execute_event, run_command_response, run_command_result, CallOutcome, CommandStart,
+    ExecuteEvent, ExecuteRequest, ExecuteResponse, RunCommandRequest, RunCommandResponse,
+    RunCommandResult, CANCEL_ANSWER_TIMEOUT, MAX_DISPATCH_CALL_ID_BYTES, MAX_MESSAGE_BYTES,
 };
 use nix::unistd::Pid;
 use prost::Message;
@@ -36,7 +36,7 @@ pub(crate) enum ExecutionRequest {
         events: mpsc::Sender<ExecuteEvent>,
     },
     Command {
-        request: RunCommandStart,
+        request: CommandStart,
         input: Box<tonic::Streaming<RunCommandRequest>>,
         events: mpsc::Sender<RunCommandResponse>,
     },
@@ -76,8 +76,8 @@ pub(crate) async fn run(
                 }
                 Some(ExecutionCommand::Execute(request)) => {
                     let (id, valid) = match &request {
-                        ExecutionRequest::Tool { request, .. } => (&request.call_id, request.call.is_some()),
-                        ExecutionRequest::Command { request, .. } => (&request.call_id, true),
+                        ExecutionRequest::Tool { request, .. } => (request.call_id.as_str(), request.call.is_some()),
+                        ExecutionRequest::Command { request, .. } => (request.call_id(), true),
                     };
                     let admitted = readiness.borrow().admit();
                     let rejection = if id.len() > MAX_DISPATCH_CALL_ID_BYTES {
@@ -106,7 +106,7 @@ pub(crate) async fn run(
                         }).is_ok(),
                     };
                     if rejection.is_some() || !delivered { continue; }
-                    let id = id.clone();
+                    let id = id.to_owned();
                     let (interrupt, interrupted) = oneshot::channel();
                     calls.insert(id.clone(), Some(interrupt));
                     let runner = runner.clone();
@@ -145,7 +145,10 @@ pub(crate) async fn run(
                                         () = events.closed() => {},
                                     }
                                 };
-                                let outcome = run_command(&request, guest.as_deref(), &mut input, &events, cancelled).await;
+                                let outcome = match request {
+                                    CommandStart::Pipe(start) => run_command(&start, guest.as_deref(), &mut input, &events, cancelled).await,
+                                    CommandStart::Terminal(start) => super::guest_terminal::run(start, guest.as_deref(), &mut input, &events, cancelled).await,
+                                };
                                 let _ = tokio::time::timeout(CANCEL_ANSWER_TIMEOUT, events.send(RunCommandResponse {
                                     event: Some(run_command_response::Event::Completed(RunCommandResult {
                                         outcome: Some(outcome),
@@ -191,7 +194,7 @@ async fn run_call(
         .stderr(Stdio::piped());
     command.process_group(0);
     if let Some(guest) = guest {
-        guest.configure_command(&mut command);
+        command.envs(guest.environment());
     }
     let mut command = Command::from(command);
     command.kill_on_drop(true);

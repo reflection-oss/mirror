@@ -474,12 +474,17 @@ def render_banner(
   return _console.Group(info, facts)
 
 
-def render_key_setup(provider: str, url: str) -> _text.Text:
+def render_key_setup(
+  provider: str, url: str, *, offer_remote: bool = False
+) -> _text.Text:
   """Actionable sign-in steps, without competing launch branding or metadata."""
   welcome = _text.Text()
   welcome.append(f'Connect to {provider}\n', style='ui.info.bold')
   welcome.append(
-    'Add an API key to start coding with Mirror.\n\n', style='default'
+    'Add an API key to start a local agent.\n\n'
+    if offer_remote
+    else 'Add an API key to start coding with Mirror.\n\n',
+    style='default',
   )
   welcome.append('1  ', style='ui.info.bold')
   welcome.append('Create a key\n   ', style='bold')
@@ -489,6 +494,10 @@ def render_key_setup(provider: str, url: str) -> _text.Text:
   welcome.append('\n\n2  ', style='ui.info.bold')
   welcome.append('Paste your key below', style='bold')
   welcome.append(' — input is hidden.', style='ui.muted')
+  if offer_remote:
+    welcome.append('\n\n3  ', style='ui.info.bold')
+    welcome.append('Or start a remote agent', style='bold')
+    welcome.append('\n   Type /remote instead of a key and press Enter.')
   return welcome
 
 

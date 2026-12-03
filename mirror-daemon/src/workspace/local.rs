@@ -16,6 +16,9 @@ use super::{
     Workspace,
 };
 
+// Materializing a checkout can be much slower than inspecting its repository.
+const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// A host directory; worktree provisioning is independent of agent execution.
 #[derive(Debug)]
 pub struct Local {
@@ -57,6 +60,33 @@ impl Workspace for Local {
         let mut command = workspace_command(&self.options, program, &self.directory);
         command.args(args);
         Process::spawn(command)
+    }
+
+    async fn preview(&self, port: u16, mut socket: tokio::net::UnixStream) -> Result<(), Status> {
+        let mut site = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .map_err(|_| Status::unavailable("workspace site unavailable"))?;
+        tokio::io::copy_bidirectional(&mut socket, &mut site)
+            .await
+            .map_err(|_| Status::unavailable("preview connection ended"))?;
+        Ok(())
+    }
+
+    async fn terminal(
+        &self,
+        size: mirror_protocol::daemon::TerminalSize,
+        input: super::TerminalInput,
+        output: &super::TerminalOutput,
+        lease: &mut crate::ExecutionLease,
+    ) -> Result<(), Status> {
+        super::Terminal::open(
+            &self.directory,
+            &self.options.home,
+            &self.options.path,
+            super::terminal_size(size)?,
+        )?
+        .serve(input, output, lease)
+        .await
     }
 
     async fn stop(&self) -> Result<(), Status> {
@@ -298,10 +328,19 @@ async fn git_worktree(
 ) -> Result<String, Status> {
     let mut command = workspace_command(options, "git", root);
     command.args(args);
-    let output = mirror_agent::run_worktree_command(common, command, exclusive)
+    let timeout = if exclusive {
+        CHECKOUT_TIMEOUT
+    } else {
+        Duration::from_secs(120)
+    };
+    let output = mirror_agent::run_worktree_command(common, command, exclusive, timeout)
         .await
-        .map_err(|_| {
-            Status::failed_precondition("could not complete locked Git worktree command")
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                Status::deadline_exceeded("workspace command timed out")
+            } else {
+                Status::failed_precondition("could not complete locked Git worktree command")
+            }
         })?;
     if !output.status.success() {
         return Err(Status::failed_precondition("Git worktree command failed"));
@@ -576,21 +615,18 @@ async fn create_jj(
         .and_then(Path::parent)
         .unwrap_or(repository);
     let path = destination(options, repository, label, name).await?;
-    jj(
-        options,
-        source,
-        &[
-            "workspace",
-            "add",
-            "--name",
-            name,
-            "--revision",
-            &revision,
-            "--",
-            text(&path)?,
-        ],
-    )
-    .await?;
+    let mut command = workspace_command(options, "jj", source);
+    command.args([
+        "workspace",
+        "add",
+        "--name",
+        name,
+        "--revision",
+        &revision,
+        "--",
+        text(&path)?,
+    ]);
+    run_workspace_command(command, &[], CHECKOUT_TIMEOUT).await?;
     let path = tokio::fs::canonicalize(path)
         .await
         .map_err(|_| Status::failed_precondition("created workspace is unavailable"))?;

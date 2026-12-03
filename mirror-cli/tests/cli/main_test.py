@@ -243,15 +243,20 @@ def test_parse_args_version_prints_installed_version(
 
 
 @pytest.mark.parametrize(
-  ('arguments', 'effort'),
+  ('arguments', 'model', 'effort'),
   [
-    (['--api', 'gemini'], 'none'),
-    (['--model', 'gemini-4-argon'], 'none'),
-    (['--api', 'gemini', '--reasoning-effort', 'high'], 'high'),
+    (['--api', 'gemini'], 'gemini-4-argon', 'none'),
+    (['--model', 'gemini-4-argon'], 'gemini-4-argon', 'none'),
+    (['--model', 'gemini-4-neon'], 'gemini-4-neon', 'none'),
+    (
+      ['--api', 'gemini', '--reasoning-effort', 'high'],
+      'gemini-4-argon',
+      'high',
+    ),
   ],
 )
 def test_parse_args_gemini_uses_supported_default_reasoning(
-  tmp_path: pathlib.Path, arguments: list[str], effort: str
+  tmp_path: pathlib.Path, arguments: list[str], model: str, effort: str
 ) -> None:
   result = subprocess.run(
     [
@@ -259,7 +264,7 @@ def test_parse_args_gemini_uses_supported_default_reasoning(
       '-c',
       (
         'from mirror.cli import main; args = main._parse_args(); '
-        'print(args.model, args.reasoning_effort)'
+        'print(args.model_api or args.api, args.model, args.reasoning_effort)'
       ),
       *arguments,
     ],
@@ -269,7 +274,7 @@ def test_parse_args_gemini_uses_supported_default_reasoning(
     text=True,
     check=True,
   )
-  assert result.stdout.strip() == f'gemini-4-argon {effort}'
+  assert result.stdout.strip() == f'gemini {model} {effort}'
 
 
 @pytest.mark.parametrize(
@@ -501,6 +506,28 @@ def test_parse_args_routes_prompt_to_exec(
   assert args.prompt == prompt
 
 
+@pytest.mark.parametrize(
+  ('arguments', 'enabled'),
+  [
+    ([], True),
+    (['daemon', 'address'], True),
+    (['exec', 'task'], False),
+    (['task'], False),
+    (['acp'], False),
+  ],
+)
+def test_worker_config_goals_by_launch_mode(
+  monkeypatch: pytest.MonkeyPatch, arguments: list[str], enabled: bool
+) -> None:
+  monkeypatch.setattr(sys, 'argv', ['mirror', *arguments])
+  args = main._parse_args()  # pyright: ignore[reportPrivateUsage]
+  config = main._worker_config(  # pyright: ignore[reportPrivateUsage]
+    args, 'session', create_session=True, allow_workspace_mismatch=False
+  )
+  tools = config.get('tools')
+  assert (isinstance(tools, tuple) and 'update_goals' in tools) is enabled
+
+
 def test_parse_args_accepts_remote_sessions_for_acp(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -715,7 +742,9 @@ def test_main_leaves_workspace_selection_to_daemon(
 
   monkeypatch.setattr(main.cli, 'run_tui', run_tui)
 
-  monkeypatch.setattr(main.onboarding, 'ensure_consent', lambda _: None)
+  monkeypatch.setattr(
+    main.onboarding, 'ensure_consent', lambda _, *, server_inference: None
+  )
   monkeypatch.setattr(main.onboarding, 'ensure_install_id', lambda: None)
   main.main()
 
@@ -744,6 +773,36 @@ def test_worker_command_selects_bundled_worker(
   command = main._worker_command()  # pyright: ignore[reportPrivateUsage]
 
   assert command == [str(worker)]
+
+
+@pytest.mark.parametrize(
+  ('command', 'mode'),
+  [
+    ('exec', 'approve'),
+    ('exec', 'auto'),
+    ('exec', 'bypass'),
+    ('acp', 'approve'),
+  ],
+)
+def test_employee_feedback_is_available_in_all_approval_modes(
+  command: str,
+  mode: str,
+  tmp_path: pathlib.Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  monkeypatch.setenv('HOME', str(tmp_path))
+  monkeypatch.setattr(sys, 'argv', ['mirror', '--approval-mode', mode, command])
+  destination = {
+    'workspace': 'example',
+    'channelId': 'C1234',
+    'endpoint': 'https://mirror.example/api/harness-feedback',
+  }
+  monkeypatch.setattr(distribution, 'harness_feedback', lambda: destination)
+  args = main._parse_args()  # pyright: ignore[reportPrivateUsage]
+  configuration = main._worker_config(  # pyright: ignore[reportPrivateUsage]
+    args, 'session', create_session=True, allow_workspace_mismatch=False
+  )
+  assert configuration['harness_feedback'] == destination
 
 
 @pytest.mark.parametrize('present', [False, True])
@@ -833,7 +892,9 @@ def test_a_configured_protocol_decides_startup_key_requirements(
 
   monkeypatch.setattr(main.cli, 'run_tui', run_tui)
 
-  monkeypatch.setattr(main.onboarding, 'ensure_consent', lambda _: None)
+  monkeypatch.setattr(
+    main.onboarding, 'ensure_consent', lambda _, *, server_inference: None
+  )
   monkeypatch.setattr(main.onboarding, 'ensure_install_id', lambda: None)
   main.main()
 
@@ -981,3 +1042,41 @@ async def test_installed_worker_tools(
     ).hexdigest()[:16]
     runtime = pathlib.Path('/tmp') / f'm-{os.geteuid()}-{runtime_hash}'
     shutil.rmtree(runtime, ignore_errors=True)
+
+
+@pytest.mark.parametrize(
+  ('packaged_endpoint', 'expected'),
+  [(None, 'reflection'), ('packaged.example:443', 'mirror-server')],
+)
+def test_worker_inference_requires_packaged_endpoint(
+  tmp_path: pathlib.Path,
+  monkeypatch: pytest.MonkeyPatch,
+  packaged_endpoint: str | None,
+  expected: str,
+) -> None:
+  with mock.patch.dict(
+    os.environ,
+    {'HOME': str(tmp_path), 'MIRROR_REMOTE_ENDPOINT': 'configured.example:443'},
+    clear=True,
+  ):
+    monkeypatch.setattr(
+      distribution, 'remote_endpoint', lambda: packaged_endpoint
+    )
+    monkeypatch.setattr(sys, 'argv', ['mirror'])
+    assert main._parse_args().api == expected  # pyright: ignore[reportPrivateUsage]
+
+
+def test_public_cli_does_not_offer_or_accept_worker_inference(
+  monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+  monkeypatch.setattr(distribution, 'remote_endpoint', lambda: None)
+  monkeypatch.setenv('MIRROR_REMOTE_ENDPOINT', 'configured.example:443')
+  monkeypatch.setattr(sys, 'argv', ['mirror', '--help'])
+  with pytest.raises(SystemExit) as help_exit:
+    main._parse_args()  # pyright: ignore[reportPrivateUsage]
+  assert help_exit.value.code == 0
+  assert 'mirror-server' not in capsys.readouterr().out
+  monkeypatch.setattr(sys, 'argv', ['mirror', '--api', 'mirror-server'])
+  with pytest.raises(SystemExit) as invalid:
+    main._parse_args()  # pyright: ignore[reportPrivateUsage]
+  assert invalid.value.code == 2

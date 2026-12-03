@@ -32,6 +32,14 @@ pub struct ExecutionContext {
     prompt_injection_policy: Option<String>,
     tasks: TaskManagerHandle,
     tool_call_id: Option<String>,
+    session_id: Option<std::sync::Arc<str>>,
+    tool_call_origin: ToolCallOrigin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolCallOrigin {
+    Model,
+    Direct,
 }
 
 /// Producer for live settings consumed by an active execution context.
@@ -44,6 +52,16 @@ pub(crate) struct ExecutionContextInput {
 }
 
 impl ExecutionContextInput {
+    pub(crate) fn tool_access(&self) -> crate::ToolAccess {
+        crate::ToolAccess {
+            disabled: self.disabled_tools.borrow().clone(),
+        }
+    }
+
+    pub(crate) fn web_provider(&self) -> Option<WebProviderConfig> {
+        *self.web_provider.borrow()
+    }
+
     pub(crate) fn set_disabled_tools(&self, names: BTreeSet<String>) {
         self.disabled_tools.send_replace(names);
     }
@@ -109,6 +127,8 @@ impl ExecutionContext {
                 .or_else(|| approval_parent.and_then(Self::prompt_injection_policy)),
             tasks,
             tool_call_id: None,
+            session_id: approval_parent.and_then(|parent| parent.session_id.clone()),
+            tool_call_origin: ToolCallOrigin::Model,
         }
     }
 
@@ -131,8 +151,29 @@ impl ExecutionContext {
         self
     }
 
+    pub(crate) fn set_session_id_if_unset(&mut self, session_id: &str) {
+        self.session_id.get_or_insert_with(|| session_id.into());
+    }
+
+    /// The owning session, shared by its in-process subagents.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
     pub(crate) fn tool_call_id(&self) -> Option<&str> {
         self.tool_call_id.as_deref()
+    }
+
+    pub(crate) fn model_tool_call_id(&self) -> Option<&str> {
+        match self.tool_call_origin {
+            ToolCallOrigin::Model => self.tool_call_id(),
+            ToolCallOrigin::Direct => None,
+        }
+    }
+
+    pub(crate) fn for_direct_tool_call(mut self) -> Self {
+        self.tool_call_origin = ToolCallOrigin::Direct;
+        self
     }
 
     pub(crate) fn with_tool_call_id(mut self, id: String) -> Self {
@@ -326,7 +367,7 @@ pub enum AgentApprovalMode {
 
 impl AgentApprovalMode {
     pub fn skips_approval(self) -> bool {
-        matches!(self, Self::Auto | Self::Bypass)
+        self == Self::Bypass
     }
 }
 

@@ -224,7 +224,13 @@ class RunningToolCall:
 
 @dataclasses.dataclass(frozen=True)
 class ComposerSubmit:
-  pass
+  """Submit the composer.
+
+  A `follow_up` sent while a turn runs waits until that turn would end, where a
+  plain submission joins it after the round in progress.
+  """
+
+  follow_up: bool = dataclasses.field(default=False, kw_only=True)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -321,6 +327,7 @@ class RestartDaemon:
   """Confirm interruption before replacing the shared local daemon."""
 
   confirmed: bool = False
+  reason: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -352,6 +359,11 @@ class RenameWorktree:
   """Set the selected worktree's user-facing alias."""
 
   alias: str
+
+
+@dataclasses.dataclass(frozen=True)
+class GoalCommand:
+  arguments: str
 
 
 @dataclasses.dataclass(frozen=True)
@@ -422,7 +434,7 @@ class CreateRemote:
 
   title: str | None = None
   workspace: mirror_pb2.Workspace | None = None
-  escalated: bool = False
+  act_for_me: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -733,6 +745,7 @@ class WorkerClosed:
 class WorkerFailed:
   message: str
   disconnected: bool = False
+  suggest_daemon_restart: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -815,10 +828,16 @@ class DismissCompletionRequested:
 
 @dataclasses.dataclass(frozen=True)
 class SubmitRequested:
-  """Submit the current composer interaction."""
+  """Submit the current composer interaction.
+
+  `slash_command` is unset until the CLI resolves a slash-prefixed draft
+  against its command catalog and filesystem. False routes the draft as text.
+  """
 
   selected_skill: skills.Skill | None
   selected_command: CommandSelection | None
+  slash_command: bool | None = None
+  follow_up: bool = dataclasses.field(default=False, kw_only=True)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -843,6 +862,13 @@ class CompactionStarted:
 @dataclasses.dataclass(frozen=True)
 class CompactionFinished:
   pass
+
+
+@dataclasses.dataclass(frozen=True)
+class TurnEnding:
+  """A non-success outcome announced before the final turn_completed delta."""
+
+  outcome: Literal['failed', 'interrupted']
 
 
 @dataclasses.dataclass(frozen=True)
@@ -946,10 +972,15 @@ class SetWebProvider:
 
 @dataclasses.dataclass(frozen=True)
 class SetRemoteModel:
-  """Choose the remote session's model; an empty `api` keeps its protocol."""
+  """Choose the remote session's model; an empty `api` keeps its protocol.
+
+  `base_url` names the inference endpoint serving the model, when it is not
+  on the server's fixed list.
+  """
 
   model_id: str
   api: str
+  base_url: str = ''
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1223,6 +1254,7 @@ type Action = (
   | RenameWorktree
   | WorkspaceTagCommand
   | CompactConversation
+  | GoalCommand
   | RewindSession
   | LoadRemoteSessions
   | CreateRemote
@@ -1301,6 +1333,7 @@ type Action = (
   | UserMessageObserved
   | CompactionStarted
   | CompactionFinished
+  | TurnEnding
   | TurnFinished
   | SessionSwitchStarted
   | SessionOpened

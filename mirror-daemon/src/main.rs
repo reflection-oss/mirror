@@ -12,6 +12,7 @@ mod history_search;
 mod session;
 mod session_projection;
 mod spawn_handle;
+mod transcript_diffs;
 mod unix_socket;
 mod workspace;
 mod workspace_registry;
@@ -563,6 +564,7 @@ async fn serve(options: &Options) -> anyhow::Result<Option<UpgradeDaemonRequest>
         supports_hosted_session_deletion: true,
         supports_user_attachments: true,
         supports_remote_sessions: true,
+        supports_follow_ups: true,
     };
     let (upgrades, requests) = mpsc::channel(1);
     let (upgrading, upgrade_status) = watch::channel(false);

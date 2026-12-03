@@ -118,6 +118,22 @@ already admitted transfers may finish, and interrupted operations are not replay
 provider control stream is required to configure it again. Hosted Mirror's
 egress contract covers authority and deployment requirements.
 
+At most 64 tunnels are open at once. Up to 256 more connections wait, each for
+up to 30 seconds, for one to close, and a connection beyond those is refused at
+once. A request the proxy does not forward gets a plain-text answer whose
+status line, `mirror-egress-refusal` header and body name the reason. `gh` and
+other Go clients, Python and `wget` print the status line's reason. `curl` and
+`git` print only the status, and `curl -v` or `curl -i` shows the status line
+and the header.
+
+| Code | Status | When |
+| --- | --- | --- |
+| `https_only` | 403 | the request is not an HTTPS `CONNECT` to port 443 |
+| `identity_invalid` | 403 | no running command holds a live identity, for example a process left running after its command ended |
+| `connection_limit` | 503, `Retry-After: 1` | 64 tunnels stayed open for the whole wait, or 256 connections were already waiting |
+| `egress_unreachable` | 502 | the gateway could not be reached or did not answer within five seconds |
+| the gateway's code | the gateway's status | the gateway refused the `CONNECT`; its body is passed on, up to 1 KiB of printable text |
+
 ## Guest profiles
 
 The `Egress` setup may carry guest profiles: named, data-only sets of

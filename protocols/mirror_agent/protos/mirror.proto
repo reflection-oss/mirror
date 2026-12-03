@@ -37,6 +37,8 @@ service MirrorRuntime {
   rpc SetSessionScope(SetSessionScopeRequest) returns (SetSessionScopeResponse);
   rpc SetSessionTitle(SetSessionTitleRequest) returns (SetSessionTitleResponse);
   rpc MarkSessionRead(MarkSessionReadRequest) returns (MarkSessionReadResponse);
+  rpc GrantOnBehalf(GrantOnBehalfRequest) returns (GrantOnBehalfResponse);
+  rpc RevokeOnBehalf(RevokeOnBehalfRequest) returns (RevokeOnBehalfResponse);
   rpc EscalateSession(EscalateSessionRequest) returns (EscalateSessionResponse);
   // Continues the caller's own live private session in their direct message
   // with the Mirror Slack app and returns a link to its thread there.
@@ -117,15 +119,52 @@ message ForkSessionRequest {
   string source_session_id = 1;
   // Rewind immediately before a user entry; mutually exclusive with after_entry_id.
   string at_entry_id = 2;
-  // Include a completed assistant response, without copying files.
+  // Include the named committed entry and its preceding trace, without copying files.
   string after_entry_id = 5;
   // Optional caller UUID, retained for recovery if the response is lost.
   string session_id = 6;
+  // A distinct boundary: older implementations must reject it rather than omit the tail.
+  ForkSnapshot snapshot = 7;
   reserved 3;
   reserved "mode";
   // Initial visibility. Unspecified inherits the source scope; local workers
   // accept unspecified/private and reject public scope.
   SessionScope scope = 4;
+}
+
+// Seal unfinished tool calls and append the frozen tail to the child as history, never input.
+message ForkSnapshot {
+  string after_entry_id = 1;
+  repeated ForkExcerpt tail = 2;
+}
+
+message ForkExcerpt {
+  oneof content {
+    string assistant_text = 1;
+    FrozenUserInput user = 2;
+  }
+}
+
+// Only authored content crosses the fork boundary, not checkpoints or runtime commands.
+message FrozenUserInput {
+  message Part {
+    oneof part {
+      string text = 1;
+      string quoted_selection = 2;
+    }
+  }
+  message Image {
+    string name = 1;
+    bytes data = 2;
+  }
+  message Document {
+    string name = 1;
+    string content = 2;
+  }
+  string content = 1;
+  repeated Part parts = 2;
+  repeated Image images = 3;
+  repeated Document documents = 4;
 }
 
 message ForkWorkspaceRequest {
@@ -156,6 +195,15 @@ message ListSessionsRequest {
   uint64 offset = 1;
   uint32 limit = 2;
   SessionScopeFilter scope = 3;
+  repeated SessionStatus statuses = 4;
+  optional google.protobuf.Timestamp ended_after = 5;
+  optional google.protobuf.Timestamp ended_before = 6;
+  SessionAutomationFilter automation = 7;
+}
+
+message SessionAutomationFilter {
+  repeated string automation_ids = 1;
+  repeated AutomationEventSource sources = 2;
 }
 
 message Session {
@@ -171,6 +219,8 @@ message Session {
   optional string parent_session_id = 8;
   SessionStatus status = 9;
   bool unread = 10;
+  google.protobuf.Timestamp turn_ended_at = 11;
+  SessionAutomation automation = 12;
 }
 
 enum SessionStatus {
@@ -340,6 +390,23 @@ message MarkSessionReadRequest {
 
 message MarkSessionReadResponse {}
 
+message OnBehalfScope {}
+
+message GrantOnBehalfRequest {
+  string session_id = 1;
+  OnBehalfScope scope = 2;
+}
+
+message GrantOnBehalfResponse {
+  google.protobuf.Timestamp on_behalf_since = 1;
+}
+
+message RevokeOnBehalfRequest {
+  string session_id = 1;
+}
+
+message RevokeOnBehalfResponse {}
+
 message EscalateSessionRequest {
   string session_id = 1;
   bool escalated = 2;
@@ -396,6 +463,22 @@ message Model {
   bool subagent_only = 6;
   bool default = 7;
   bool fast_mode = 8;
+  // Set when the model is served by a self-hosted inference endpoint rather
+  // than a provider on the server's fixed list. A session selects it by
+  // sending `id` as the model and `endpoint.base_url` as the base URL; the
+  // server admits that pair only while the endpoint is listed.
+  optional InferenceEndpoint endpoint = 9;
+}
+
+message InferenceEndpoint {
+  string name = 1;
+  string cluster = 2;
+  string base_url = 3;
+  // The person who launched the endpoint, as its `created-by` label names them.
+  string created_by = 4;
+  // Whether `created_by` is the caller of ListModels. ListModels lists the
+  // caller's endpoints first, newest first.
+  bool created_by_caller = 5;
 }
 
 message ListModelsRequest {}
@@ -530,6 +613,16 @@ message AgentDefinition {
   // Persisted in local workspace preferences, but not supported yet for
   // saved hosted agents.
   optional string speed = 11;
+  // `auto` or `bypass`: the approval mode a hosted session started as this
+  // agent begins in, until someone changes it. Unset begins in the server's
+  // default. Local sessions ignore it.
+  optional string approval_mode = 13;
+  message ToolsMcp {
+    string name = 1;
+    string url = 2;
+    uint32 timeout_seconds = 3;
+  }
+  repeated ToolsMcp tools_mcps = 12;
 }
 
 // The part of a hosted server's egress policy that a saved agent's sessions
@@ -547,6 +640,11 @@ message EgressProfile {
   repeated Host hosts = 1;
   // Names of the server's credential rules the agent may use.
   repeated string rules = 2;
+  message Account {
+    string provider = 1;
+    string name = 2;
+  }
+  repeated Account accounts = 3;
 }
 
 message Agent {
@@ -557,6 +655,7 @@ message Agent {
   AgentDefinition definition = 4;
   EgressProfile egress_profile = 5;
   repeated string egress_profile_problems = 6;
+  string principal_id = 7;
 }
 
 message CreateAgentRequest {
@@ -716,6 +815,8 @@ message HmacSha256Verifier {
 }
 
 message AutomationEventPayload {
+  // Server span that admitted this event, for linking asynchronous routing attempts.
+  optional string trace_parent = 4;
   oneof kind {
     WebhookPayload webhook = 1;
     SchedulePayload schedule = 2;
@@ -778,6 +879,12 @@ message AutomationEvent {
   optional string session_id = 5;
   google.protobuf.Timestamp created_at = 6;
   optional google.protobuf.Timestamp routed_at = 7;
+}
+
+message SessionAutomation {
+  string automation_id = 1;
+  string automation_name = 2;
+  AutomationEvent event = 3;
 }
 
 message WebhookSource {

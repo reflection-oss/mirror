@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+import io
+import re
 from typing import override
 
 import pytest
@@ -12,12 +14,13 @@ from prompt_toolkit.application import application, current
 from prompt_toolkit.input import defaults
 from prompt_toolkit.key_binding import key_bindings, key_processor
 from prompt_toolkit.layout import containers, controls, layout
-from prompt_toolkit.output import base
+from prompt_toolkit.output import base, vt100
 
 from mirror.cli import (
   actions,
   retained,
   screen_selection,
+  terminal,
   transcript,
   workspace_application,
   workspace_tags,
@@ -90,6 +93,10 @@ async def test_background_failures_report_once_without_suspending_terminal() -> 
       await handled.wait()
       assert first.done()
       assert len(reports) == 1
+      assert (
+        'RuntimeError' in reports[0]
+        and 'synthetic stream failure' not in reports[0]
+      )
       assert output.left == 0, (
         'Background errors must not expose the primary screen'
       )
@@ -301,6 +308,46 @@ async def test_workspace_handoff_keeps_one_application_and_terminal_screen() -> 
         assert await asyncio.wait_for(selected, 1) is None
     assert output.left == 1
     assert output.titles == ['Mirror · alpha', 'Mirror · beta', None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('term', ['xterm-256color', 'dumb'])
+async def test_program_status_follows_selected_view_without_repeating_frames(
+  term: str,
+) -> None:
+  stream = io.StringIO()
+  output = vt100.Vt100_Output(
+    stream, lambda: data_structures.Size(24, 80), term=term, enable_cpr=False
+  )
+  with defaults.create_pipe_input() as pipe:
+    owner = workspace_application.WorkspaceApplication(
+      input=pipe, output=output
+    )
+    view = workspace_application.WorkspaceApplication(input=pipe, output=output)
+    view.program_status = lambda: terminal.ProgramStatus.PERMISSION
+    rendered = asyncio.Event()
+
+    def after_render(_: application.Application[str | None]) -> None:
+      rendered.set()
+
+    view.after_render += after_render
+
+    async def run() -> None:
+      selected = asyncio.create_task(owner.show_view(view))
+      await rendered.wait()
+      rendered.clear()
+      owner.invalidate()
+      await rendered.wait()
+      owner.exit_for_handoff('quit')
+      await selected
+
+    await owner.run_views(run)
+  reports = re.findall(r'\x1b\]7501;([^\x1b]*)\x1b\\', stream.getvalue())
+  assert reports == (
+    []
+    if term == 'dumb'
+    else ['state=blocked:kind=permission:app=mirror', 'state=idle:app=mirror']
+  )
 
 
 def test_set_workspace_title_tracks_metadata_without_repeating_writes() -> None:

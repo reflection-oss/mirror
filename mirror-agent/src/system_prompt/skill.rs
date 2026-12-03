@@ -29,11 +29,19 @@ impl Skill {
     }
 }
 
-/// Return exact whitespace-delimited skill mentions without repeats.
+/// Return the skills a message invokes, in order and without repeats.
+///
+/// Any whitespace-delimited `$name` token invokes a skill, and so does a first word
+/// of `/name`, the slash-command form.
 pub fn mentioned_skills<'a>(text: &str, available: &'a [Skill]) -> Vec<&'a Skill> {
     let mut seen = HashSet::new();
     text.split_whitespace()
-        .filter_map(|token| token.strip_prefix('$'))
+        .enumerate()
+        .filter_map(|(index, token)| {
+            token
+                .strip_prefix('$')
+                .or_else(|| token.strip_prefix('/').filter(|_| index == 0))
+        })
         .filter_map(|name| available.iter().find(|skill| skill.name == name))
         .filter(|skill| seen.insert(skill.name.as_str()))
         .collect()
@@ -84,6 +92,59 @@ pub fn load_skills(cwd: &Path, global_dir: Option<&Path>) -> Vec<Skill> {
         .unwrap_or_default(),
     );
     skills
+}
+
+/// Snapshot only SKILL.md files inside the personal skill root.
+pub fn personal_skill_snapshot(
+    root: &Path,
+) -> std::io::Result<Vec<mirror_protocol::PersonalSkill>> {
+    use super::load_instructions::ContextFiles;
+    match fs::metadata(root) {
+        Ok(meta) if meta.is_dir() => (),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(_) => {
+            return Err(std::io::Error::other(
+                "personal skills path is not a directory",
+            ))
+        }
+        Err(err) => return Err(err),
+    }
+    let root = fs::canonicalize(root)?;
+    let skills = read_skills(
+        std::slice::from_ref(&root),
+        &mut ContextFiles::personal_skills(root.clone()),
+    )?
+    .into_iter()
+    .map(|skill| mirror_protocol::PersonalSkill {
+        name: skill.name,
+        description: skill.description,
+        body: skill.body,
+        disable_model_invocation: skill.disable_model_invocation,
+    })
+    .collect::<Vec<_>>();
+    validate_personal_skills(&skills)?;
+    Ok(skills)
+}
+
+pub fn validate_personal_skills(skills: &[mirror_protocol::PersonalSkill]) -> std::io::Result<()> {
+    let mut names = HashSet::new();
+    if skills.len() > 128
+        || skills.iter().any(|skill| {
+            !valid_name(&skill.name)
+                || !names.insert(&skill.name)
+                || skill.description.trim().is_empty()
+        })
+        || skills
+            .iter()
+            .map(|skill| skill.name.len() + skill.description.len() + skill.body.len())
+            .sum::<usize>()
+            > 256 * 1024
+    {
+        return Err(std::io::Error::other(
+            "invalid personal skills (maximum 128 skills, 256 KiB total)",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn read_skills(
@@ -212,7 +273,10 @@ pub(super) fn parse_command(path: &Path, raw: &str) -> Option<Skill> {
         return None;
     }
     Some(Skill {
-        description: frontmatter.description.unwrap_or_else(|| name.clone()),
+        description: frontmatter
+            .description
+            .filter(|description| !description.trim().is_empty())
+            .unwrap_or_else(|| name.clone()),
         name,
         body,
         path: path.to_path_buf(),
@@ -481,6 +545,24 @@ mod tests {
         assert_eq!(skills.len(), 1);
         assert_ne!(skills[0].name, "leaked");
         assert_matches!(skills.as_slice(), [Skill { name, .. }] if name == "pdf");
+    }
+
+    #[test]
+    fn a_leading_slash_command_invokes_a_skill_but_a_later_one_does_not() {
+        let skills = ["review", "pdf", "plan"].map(|name| Skill {
+            name: name.to_string(),
+            description: format!("{name} skill."),
+            body: String::new(),
+            path: PathBuf::from(format!("{name}/SKILL.md")),
+            disable_model_invocation: false,
+        });
+
+        let invoked = mentioned_skills("  /review then /plan with $pdf", &skills)
+            .into_iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>();
+
+        assert_eq!(invoked, ["review", "pdf"]);
     }
 
     fn write_skill(directory: &Path, name: &str, description: &str) {

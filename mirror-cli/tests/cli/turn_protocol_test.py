@@ -40,6 +40,42 @@ def _busy_with_acknowledged_queue() -> state.State:
   )
 
 
+def test_composer_submit_follow_up_during_a_turn_sends_a_follow_up() -> None:
+  current = _reduce(
+    _state(),
+    actions.WorkerStarted(),
+    actions.TurnStarted(),
+    actions.RestoreDraft('then run the tests'),
+  )
+  updated, emitted = reducer.reduce(
+    current, actions.ComposerSubmit(follow_up=True)
+  )
+  assert updated.turn.queued == ('then run the tests',)
+  assert (
+    effects.SendQueuedInstruction('then run the tests', follow_up=True)
+    in emitted
+  )
+
+
+def test_goal_during_startup_queries_only_the_original_session() -> None:
+  waiting, notice = reducer.reduce(_state(), actions.GoalCommand(''))
+  assert notice
+  ready, emitted = reducer.reduce(waiting, actions.WorkerStarted())
+  assert emitted == (effects.GoalCommand(''),)
+  assert not reducer.reduce(ready, actions.WorkerStarted())[1]
+  switched = _reduce(waiting, actions.SessionOpened('other'))
+  assert not reducer.reduce(switched, actions.WorkerStarted())[1]
+
+
+def test_goal_edit_during_startup_keeps_the_command_for_retry() -> None:
+  waiting, emitted = reducer.reduce(
+    _state(), actions.GoalCommand('check the build')
+  )
+  assert waiting.composer.text == '/goal check the build'
+  assert any(isinstance(effect, effects.EmitText) for effect in emitted)
+  assert not reducer.reduce(waiting, actions.WorkerStarted())[1]
+
+
 def test_reconnecting_keeps_drafts_and_blocks_submission_and_approval() -> None:
   request = actions.ApprovalRequest(call_id='call', name='bash', args='{}')
   current = _reduce(

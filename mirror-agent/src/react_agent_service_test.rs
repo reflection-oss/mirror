@@ -11,7 +11,7 @@ use crate::compaction::SummaryCompactorFactory;
 use crate::providers::Completion;
 use crate::providers::CompletionRequest;
 use crate::providers::{ModelApi, ModelProvider, ModelProviderConfig, DEFAULT_CONTEXT_WINDOW};
-use crate::tools::web_test_server::{TestResponse, TestServer};
+use crate::tools::web::web_test_server::{TestResponse, TestServer};
 use crate::tools::ToolDefinition;
 use crate::tools::ToolOutput;
 use crate::Store;
@@ -49,6 +49,7 @@ use crate::providers::LlmError;
 use crate::providers::StreamEvent;
 use crate::react::InMemoryStore;
 use crate::react::ReactAgentConfig;
+use crate::react::TurnEnd;
 use crate::system_prompt::Skill;
 use crate::system_prompt::SystemPromptConfig;
 use crate::tools::AnyTool;
@@ -269,6 +270,9 @@ struct RetryInbox {
     commands: mpsc::UnboundedSender<RetryInboxCommand>,
     pending: tokio::sync::watch::Receiver<Vec<AgentMessage>>,
     unfinished: AtomicBool,
+    linked_origins: std::sync::Mutex<Vec<String>>,
+    /// Signalled when a withdrawal starts waiting for the next append.
+    withdrawing: tokio::sync::Notify,
 }
 
 #[derive(Debug)]
@@ -276,6 +280,7 @@ enum RetryInboxCommand {
     Admit(Box<AgentMessage>, oneshot::Sender<InboxAdmission>),
     Take(oneshot::Sender<Result<Vec<AgentMessage>, StoreError>>),
     Appended(Vec<AgentMessage>, oneshot::Sender<()>),
+    Withdraw(String, oneshot::Sender<bool>),
 }
 
 impl RetryInbox {
@@ -312,6 +317,12 @@ impl RetryInbox {
                         let result = reads.pop_front().unwrap_or(Ok(()));
                         let _ = reply.send(result.map(|()| pending.clone()));
                     }
+                    RetryInboxCommand::Withdraw(message_id, reply) => {
+                        let before = pending.len();
+                        pending.retain(|input| input.id != message_id);
+                        snapshots.send_replace(pending.clone());
+                        let _ = reply.send(pending.len() < before);
+                    }
                     RetryInboxCommand::Appended(entries, reply) => {
                         pending.retain(|input| !entries.iter().any(|entry| entry.id == input.id));
                         appended.extend(entries);
@@ -326,6 +337,8 @@ impl RetryInbox {
                 commands,
                 pending: snapshot,
                 unfinished: AtomicBool::new(false),
+                linked_origins: Default::default(),
+                withdrawing: Default::default(),
             }),
             recorded,
         )
@@ -338,6 +351,13 @@ impl RetryInbox {
 }
 
 impl Inbox for RetryInbox {
+    fn link_input_origin(&self, _turn: &tracing::Span, origin: &str) {
+        self.linked_origins
+            .lock()
+            .expect("linked origins")
+            .push(origin.to_owned());
+    }
+
     fn admit<'a>(
         &'a self,
         _session_id: &'a str,
@@ -362,6 +382,26 @@ impl Inbox for RetryInbox {
                 .send(RetryInboxCommand::Take(reply))
                 .expect("inbox actor running");
             response.await.expect("inbox read")
+        })
+    }
+
+    fn withdraw<'a>(
+        &'a self,
+        _session_id: &'a str,
+        message_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            // Like a store whose withdrawal queues behind the session's write
+            // in progress, this one lands only after the next append.
+            let mut appended = self.pending.clone();
+            appended.borrow_and_update();
+            self.withdrawing.notify_one();
+            appended.changed().await.expect("inbox actor running");
+            let (reply, response) = oneshot::channel();
+            self.commands
+                .send(RetryInboxCommand::Withdraw(message_id.to_string(), reply))
+                .expect("inbox actor running");
+            Ok(response.await.expect("inbox withdrawal"))
         })
     }
 
@@ -459,7 +499,7 @@ async fn spawn_inbox_service(
             inbox,
         }),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -509,7 +549,7 @@ async fn spawn_service_with_unfinished_turn(
             inbox: inbox.clone(),
         }),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -628,6 +668,7 @@ impl AnyTool for HostRequestTool {
                 .send(HostToolRequest {
                     name: self.name().to_string(),
                     arguments: arguments.to_string(),
+                    parent_tool_call_id: None,
                     timeout: Duration::from_secs(300),
                     response,
                 })
@@ -701,7 +742,7 @@ struct AskingTool;
 
 impl AnyTool for AskingTool {
     fn name(&self) -> &str {
-        "escalate"
+        "request_on_behalf"
     }
 
     fn needs_approval(&self) -> bool {
@@ -721,7 +762,7 @@ impl AnyTool for AskingTool {
         _arguments: &'a str,
         _context: &'a ExecutionContext,
     ) -> Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
-        Box::pin(async { ToolOutput::success("escalated") })
+        Box::pin(async { ToolOutput::success("acting on your behalf") })
     }
 }
 
@@ -889,7 +930,7 @@ async fn service_routes_client_hosted_tools_with_single_use_call_ids() {
         Box::new(tool_executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         Some(host_tool_requests),
@@ -989,7 +1030,7 @@ async fn refreshed_prompt_recomputes_retention_or_fails_without_committing_a_win
             Box::new(tool_executor),
             Box::new(InMemoryStore::default()),
             "session",
-            AgentApprovalMode::Auto,
+            AgentApprovalMode::Bypass,
             Vec::new(),
             Vec::new(),
             None,
@@ -1088,7 +1129,7 @@ async fn system_prompt_is_frozen_until_compaction_and_persisted() {
         Box::new(tool_executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -1158,7 +1199,7 @@ async fn system_prompt_is_frozen_until_compaction_and_persisted() {
         Box::new(tool_executor),
         Box::new(store),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -1180,6 +1221,495 @@ async fn system_prompt_is_frozen_until_compaction_and_persisted() {
     wait_for_turn(&mut events).await;
     assert_eq!(requests.seen()[0].inference, Some(default_inference()));
     assert_matches!(&requests.seen()[0].messages[0], chat_record::Message::System(system) if system.content.contains("updated preference"));
+    close_service(&service, runtime).await;
+}
+
+async fn goal_service(
+    workspace: &Path,
+    create: bool,
+    model: ScriptedModel,
+    mut tools: Vec<Box<dyn AnyTool>>,
+) -> (ReactAgentServiceHandle, tokio::task::JoinHandle<()>) {
+    let store = SQLiteStore::open(&workspace.join("db"), "session", workspace, create, false)
+        .expect("store");
+    let goals = goal::Goals::new("session");
+    tools.push(Box::new(goals.clone()));
+    start_service(
+        store,
+        model,
+        tools,
+        ReactAgentConfig::default(),
+        AgentApprovalMode::Auto.into(),
+        vec![Box::new(goals)],
+    )
+    .await
+}
+
+fn goal_input(kind: &str, objective: Option<&str>) -> AgentMessage {
+    AgentMessage {
+        id: Uuid::new_v4().to_string(),
+        payload: Some(agent_message::Payload::Extension(ExtensionRecord {
+            extension: crate::goal::INPUT.into(),
+            kind: kind.into(),
+            data: objective.map(|s| prost_types::Struct {
+                fields: [("objective".into(), s.into())].into(),
+            }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+fn report_call(id: &str, status: &str, reason: &str) -> ToolCall {
+    let mut call = tool_call(id, goal::TOOL);
+    call.function.as_mut().expect("function").arguments =
+        serde_json::json!({"status": status, "reason": reason}).to_string();
+    call
+}
+
+#[tokio::test]
+async fn goal_report_requires_an_active_goal_and_only_one_valid_report_can_finish_it() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut reports = completion("");
+    reports.message.tool_calls = vec![
+        report_call("empty", "complete", " "),
+        report_call("first", "blocked", "Missing file"),
+        report_call("second", "complete", "Done"),
+    ];
+    let mut no_goal = completion("");
+    no_goal.message.tool_calls = vec![report_call("inactive", "complete", "Done")];
+    let model = ScriptedModel::new(
+        [
+            reports,
+            completion("Blocked"),
+            no_goal,
+            completion("Not active"),
+        ]
+        .map(ModelResponse::Completion),
+    );
+    let (service, runtime) = goal_service(dir.path(), true, model, Vec::new()).await;
+    let mut events = service.events();
+    service
+        .accept(goal_input("set", Some("Check file")))
+        .await
+        .expect("start");
+    wait_for_turn(&mut events).await;
+    run_turn(&service, "Try again", "again").await;
+    let history = service.messages().await.expect("history");
+    let replies: Vec<_> = history
+        .iter()
+        .filter_map(|entry| match &entry.payload {
+            Some(agent_message::Payload::Chat(ChatRecord {
+                message: Some(chat_record::Message::Tool(tool)),
+                success,
+                ..
+            })) => Some((tool.tool_call_id.as_str(), *success)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        replies,
+        [
+            ("empty", false),
+            ("first", true),
+            ("second", false),
+            ("inactive", false)
+        ]
+    );
+    let goal = goal::restore(&history, "session").expect("snapshot");
+    assert_eq!(goal.status, goal::Status::Blocked);
+    assert_eq!(goal.reason, "Missing file");
+    let direct = service
+        .call_tool(
+            goal::TOOL.into(),
+            r#"{"status":"complete","reason":"Done"}"#.into(),
+        )
+        .await
+        .expect("tool output");
+    assert!(!direct.success);
+    assert!(direct.content.contains("Only a model turn"));
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn goal_restart_pauses_active_compacted_goal_without_running() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let db = dir.path().join("db");
+    let mut checkpoint = initialized_trace(Vec::new());
+    let Some(agent_message::Payload::ContextWindow(window)) = &mut checkpoint[0].payload else {
+        panic!("expected window")
+    };
+    window.compaction = Some(mirror_protocol::Compaction {
+        recent: vec![goal::snapshot(Some(&goal::Goal {
+            session_id: "session".into(),
+            objective: "Check file".into(),
+            status: goal::Status::Active,
+            reason: String::new(),
+            turns: 1,
+        }))],
+        ..Default::default()
+    });
+    seed_entries(&db, dir.path(), checkpoint).await;
+    let mut model = ScriptedModel::new([]);
+    let mut requests = model.requests();
+    let (service, runtime) = goal_service(dir.path(), false, model, Vec::new()).await;
+    let goal =
+        goal::restore(&service.messages().await.expect("history"), "session").expect("snapshot");
+    assert_eq!(goal.status, goal::Status::Paused);
+    assert_eq!(goal.objective, "Check file");
+    assert!(requests.seen().is_empty());
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn disabled_goal_does_not_run_or_change_the_normal_tool_list() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut model = ScriptedModel::new([ModelResponse::Completion(completion("done"))]);
+    let mut requests = model.requests();
+    let (service, runtime) = spawn_service(
+        &dir.path().join("db"),
+        dir.path(),
+        true,
+        model,
+        vec![],
+        ReactAgentConfig::default(),
+    )
+    .await;
+    assert!(service
+        .accept(goal_input("set", Some("Finish tests")))
+        .await
+        .is_err());
+    assert!(requests.seen().is_empty());
+    run_turn(&service, "ordinary input", "user").await;
+    assert!(requests.seen()[0].tools.is_empty());
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn host_tool_named_update_goals_does_not_enable_goal_controls() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let host = crate::HostTool::new(
+        mirror_protocol::HostToolDefinition {
+            name: goal::TOOL.into(),
+            parameters_json: "{}".into(),
+            ..Default::default()
+        },
+        mpsc::unbounded_channel().0,
+    )
+    .expect("host tool");
+    let (service, runtime) = spawn_service(
+        &dir.path().join("db"),
+        dir.path(),
+        true,
+        ScriptedModel::new([]),
+        vec![Box::new(host)],
+        ReactAgentConfig::default(),
+    )
+    .await;
+    assert!(service
+        .accept(goal_input("set", Some("Finish tests")))
+        .await
+        .is_err());
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn goal_steers_after_current_tool_without_interrupting() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let (host, mut calls) = mpsc::unbounded_channel();
+    let (started, mut next) = mpsc::unbounded_channel();
+    let (_finish, pending) = oneshot::channel();
+    let mut model = ScriptedModel::new([
+        ModelResponse::Completion(tool_completion("in-flight", "host")),
+        ModelResponse::Delayed {
+            started,
+            completion: pending,
+        },
+    ]);
+    let mut requests = model.requests();
+    let (service, runtime) = goal_service(
+        dir.path(),
+        true,
+        model,
+        vec![Box::new(HostRequestTool { requests: host })],
+    )
+    .await;
+    service
+        .accept(user_message("start".into(), "first".into(), None))
+        .await
+        .expect("start");
+    let call = calls.recv().await.expect("tool running");
+    let input = goal_input("set", Some("Check the fixture"));
+    service
+        .accept(input.clone())
+        .await
+        .expect("admit while tool is running");
+    service.accept(input).await.expect("replayed admission");
+    call.response
+        .send(ToolOutput::success("fixture result"))
+        .expect("original tool is still running");
+    next.recv().await.expect("next inference");
+    let requests = requests.seen();
+    let request = &requests[1];
+    assert_eq!(requests[0].tools, request.tools);
+    assert_matches!(request.messages.last(), Some(chat_record::Message::User(user)) if user.content.contains("Check the fixture"));
+    assert!(request.messages.iter().any(|message| matches!(message, chat_record::Message::Tool(tool) if tool.content == "fixture result")));
+    assert!(request
+        .tools
+        .iter()
+        .any(|tool| tool.name == crate::goal::TOOL));
+    assert_eq!(request.messages.iter().filter(|m| matches!(m, chat_record::Message::User(u) if u.content.contains("Check the fixture"))).count(), 1);
+    service
+        .accept(goal_input("clear", None))
+        .await
+        .expect("stop goal");
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn goal_set_during_final_reply_steers_the_same_turn() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let (started, mut running) = mpsc::unbounded_channel();
+    let (finish, pending) = oneshot::channel();
+    let mut report = completion("");
+    report.message.tool_calls = vec![report_call("verified", "complete", "Fixture passed")];
+    let mut model = ScriptedModel::new([
+        ModelResponse::Delayed {
+            started,
+            completion: pending,
+        },
+        ModelResponse::Completion(report),
+        ModelResponse::Completion(completion("Verified")),
+    ]);
+    let mut requests = model.requests();
+    let (service, runtime) = goal_service(dir.path(), true, model, Vec::new()).await;
+    let mut events = service.events();
+    service
+        .accept(user_message("start".into(), "first".into(), None))
+        .await
+        .expect("start");
+    running.recv().await.expect("model running");
+    service
+        .accept(goal_input("set", Some("Verify fixture")))
+        .await
+        .expect("admit goal");
+    finish
+        .send(completion("Initial answer"))
+        .expect("finish initial reply");
+    let turn = wait_for_turn(&mut events).await;
+    assert!(!turn
+        .iter()
+        .any(|e| matches!(e, ReactServiceEvent::TurnError(_))));
+    let history = service.messages().await.expect("history");
+    assert_final_answer(&history, "Verified");
+    assert_eq!(goal::restore(&history, "session").expect("goal").turns, 1);
+    assert_matches!(requests.seen()[1].messages.last(), Some(chat_record::Message::User(user)) if user.content.contains("Verify fixture"));
+    close_service(&service, runtime).await;
+}
+
+#[test]
+fn goal_checkpoint_preserves_only_state_and_fails_closed_for_forks_and_clear() {
+    use crate::goal;
+    let retained = goal::snapshot(Some(&goal::Goal {
+        session_id: "session".into(),
+        objective: "Finish fixture".into(),
+        status: goal::Status::Active,
+        reason: String::new(),
+        turns: 1,
+    }));
+    assert!(retained.to_llm_messages().is_empty());
+    assert!(validate_input(&retained, true).is_err());
+    let window = AgentMessage {
+        payload: Some(agent_message::Payload::ContextWindow(
+            mirror_protocol::ContextWindowRecord {
+                compaction: Some(mirror_protocol::Compaction {
+                    recent: vec![retained],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    let history = std::slice::from_ref(&window);
+    assert_eq!(
+        goal::restore(history, "session")
+            .expect("restored")
+            .objective,
+        "Finish fixture"
+    );
+    assert!(goal::restore(history, "fork").is_none());
+    assert!(goal::restore(&[window, goal::snapshot(None)], "session").is_none());
+}
+
+#[tokio::test]
+async fn goal_pause_interrupts_inference_and_clear_does_not_restart() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let (started, mut running) = mpsc::unbounded_channel();
+    let (_completion, pending) = oneshot::channel();
+    let mut model = ScriptedModel::new([ModelResponse::Delayed {
+        started,
+        completion: pending,
+    }]);
+    let mut requests = model.requests();
+    let (service, runtime) = goal_service(dir.path(), true, model, Vec::new()).await;
+    service
+        .accept(goal_input("set", Some("Verify tests")))
+        .await
+        .expect("start");
+    running.recv().await.expect("model running");
+    service
+        .accept(goal_input("pause", None))
+        .await
+        .expect("pause");
+    let history = service.messages().await.expect("history");
+    assert_eq!(
+        crate::goal::restore(&history, "session")
+            .expect("paused")
+            .status,
+        crate::goal::Status::Paused
+    );
+    service
+        .accept(goal_input("clear", None))
+        .await
+        .expect("clear");
+    assert!(crate::goal::restore(&service.messages().await.expect("history"), "session").is_none());
+    assert_eq!(requests.seen().len(), 1);
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn busy_goal_controls_commit_in_order_without_interrupting_the_reply() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let (started, mut running) = mpsc::unbounded_channel();
+    let (finish, pending) = oneshot::channel();
+    let mut report = completion("");
+    report.message.tool_calls = vec![report_call("blocked", "blocked", "Missing fixture")];
+    let mut model = ScriptedModel::new([
+        ModelResponse::Completion(report),
+        ModelResponse::Delayed {
+            started,
+            completion: pending,
+        },
+    ]);
+    let mut requests = model.requests();
+    let (service, runtime) = goal_service(dir.path(), true, model, Vec::new()).await;
+    let mut events = service.events();
+    service
+        .accept(goal_input("set", Some("Check the fixture")))
+        .await
+        .expect("start");
+    running.recv().await.expect("final reply running");
+    service
+        .accept(goal_input("resume", None))
+        .await
+        .expect("admit resume");
+    service
+        .accept(goal_input("clear", None))
+        .await
+        .expect("admit clear");
+    finish
+        .send(completion("Needs a fixture"))
+        .expect("reply was not interrupted");
+    wait_for_turn(&mut events).await;
+    let history = service.messages().await.expect("history");
+    let snapshots = history
+        .iter()
+        .filter_map(|entry| {
+            crate::goal::committed(std::slice::from_ref(entry), "session")
+                .map(|g| g.map(|g| g.status))
+        })
+        .collect::<Vec<_>>();
+    use crate::goal::Status::{Active, Blocked};
+    assert_eq!(snapshots, [Some(Active), Some(Blocked), Some(Active), None]);
+    assert_eq!(requests.seen().len(), 2);
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn goal_turn_limit_appends_a_pause_without_another_model_call() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut model = ScriptedModel::new(
+        (0..goal::MAX_TURNS).map(|_| ModelResponse::Completion(completion("Working"))),
+    );
+    let mut requests = model.requests();
+    let (service, runtime) = goal_service(dir.path(), true, model, Vec::new()).await;
+    let mut events = service.events();
+    service
+        .accept(goal_input("set", Some("Check fixture")))
+        .await
+        .expect("start");
+    loop {
+        if let ReactServiceEvent::Agent(AgentEvent::Entries(entries)) =
+            events.recv().await.expect("goal event")
+        {
+            if goal::restore(&entries, "session").is_some_and(|g| g.status == goal::Status::Paused)
+            {
+                break;
+            }
+        }
+    }
+    let goal = goal::restore(&service.messages().await.expect("history"), "session").expect("goal");
+    assert_eq!(goal.status, goal::Status::Paused);
+    assert_eq!(goal.reason, "Goal turn limit reached.");
+    assert_eq!(requests.seen().len(), goal::MAX_TURNS as usize);
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn goal_continues_until_report_and_restores_without_running() {
+    let dir = tempfile::tempdir().expect("workspace");
+    let mut report = completion("");
+    report.message.tool_calls = vec![report_call("verified", "complete", "All 12 tests passed")];
+    let mut model = ScriptedModel::new(
+        [completion("Checking"), report, completion("Verified")].map(ModelResponse::Completion),
+    );
+    let mut requests = model.requests();
+    let (service, runtime) = goal_service(dir.path(), true, model, Vec::new()).await;
+    let mut events = service.events();
+    service
+        .accept(goal_input("set", Some("Verify tests")))
+        .await
+        .expect("start goal");
+    let first = wait_for_turn(&mut events).await;
+    let second = wait_for_turn(&mut events).await;
+    let turn_id = |events: &[ReactServiceEvent]| {
+        events
+            .iter()
+            .find_map(|event| match event {
+                ReactServiceEvent::TurnStarted { turn_id } => turn_id.clone(),
+                _ => None,
+            })
+            .expect("service turn id")
+    };
+    assert_ne!(turn_id(&first), turn_id(&second));
+    let requests = requests.seen();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].tools[0].name, crate::goal::TOOL);
+    assert_eq!(requests[2].tools, requests[1].tools);
+    let history = service.messages().await.expect("history");
+    let prompts: Vec<_> = history.iter().filter(|entry| matches!(&entry.payload, Some(agent_message::Payload::Extension(r)) if r.extension == goal::EXTENSION && r.kind == "continue")).collect();
+    assert_eq!(prompts.len(), 1);
+    let emitted_prompt = |event: &ReactServiceEvent| matches!(event, ReactServiceEvent::Agent(AgentEvent::Entries(entries)) if entries.contains(prompts[0]));
+    assert!(!first.iter().any(emitted_prompt));
+    assert!(second.iter().any(emitted_prompt));
+    assert_eq!(prompts[0].turn_id, turn_id(&second).into());
+    assert!(
+        !awaits_model(std::slice::from_ref(prompts[0])),
+        "restart must not resume an abandoned goal prompt"
+    );
+    let goal = goal::restore(&history, "session").expect("snapshot");
+    assert_eq!(goal.turns, 2);
+    assert_matches!(requests[1].messages.last(), Some(chat_record::Message::User(user)) if user.content.contains("Verify tests"));
+    close_service(&service, runtime).await;
+    let mut model = ScriptedModel::new([]);
+    let mut requests = model.requests();
+    let (service, runtime) = goal_service(dir.path(), false, model, Vec::new()).await;
+    let goal = crate::goal::restore(&service.messages().await.expect("history"), "session")
+        .expect("restored");
+    assert_eq!(goal.status, crate::goal::Status::Complete);
+    assert_eq!(goal.reason, "All 12 tests passed");
+    assert!(requests.seen().is_empty());
     close_service(&service, runtime).await;
 }
 
@@ -1403,7 +1933,7 @@ async fn undiscovered_context_window_is_recorded_as_a_session_warning() {
         Box::new(tools),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -1546,7 +2076,7 @@ async fn model_switch_uses_the_new_endpoints_catalog_for_compaction_and_budgetin
         Box::new(tools),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -1752,7 +2282,7 @@ async fn explicit_skill_mentions_append_one_persisted_user_context() {
         Box::new(tool_executor),
         Box::new(store),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         vec![Skill {
             name: "review".to_string(),
             description: "Review code.".to_string(),
@@ -1792,6 +2322,200 @@ async fn explicit_skill_mentions_append_one_persisted_user_context() {
     );
     close_service(&service, runtime).await;
     assert_eq!(load_entries(&database, directory.path()).await, messages);
+}
+
+#[tokio::test]
+async fn inventory_lists_skills_that_a_leading_slash_command_invokes() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let database = directory.path().join("react.db");
+    let store = SQLiteStore::open(&database, "session", directory.path(), true, false)
+        .expect("open SQLite store");
+    let tool_executor = DirectToolExecutor::new(Vec::new());
+    let agent = ReactAgent::new(
+        ScriptedModel::new([ModelResponse::Completion(completion("done"))]),
+        test_provider(DEFAULT_CONTEXT_WINDOW).await,
+        None,
+        SummaryCompactorFactory,
+        &tool_executor,
+        system_prompt(),
+        ReactAgentConfig::default(),
+    )
+    .expect("create agent");
+    let (service, runtime) = ReactAgentService::start(
+        agent,
+        Box::new(tool_executor),
+        Box::new(store),
+        "session",
+        AgentApprovalMode::Auto,
+        vec![Skill {
+            name: "review".to_string(),
+            description: "Review code.".to_string(),
+            body: "Follow the checklist.".to_string(),
+            path: std::path::PathBuf::from("skills/review/SKILL.md"),
+            disable_model_invocation: true,
+        }],
+        Vec::new(),
+        None,
+        tokio::sync::broadcast::channel(1024).0,
+        None,
+        Vec::new(),
+    )
+    .await
+    .expect("create service");
+    let runtime = tokio::spawn(runtime);
+    service.open().await.expect("open service");
+
+    let inventory = service.inspect_tools(false).await.expect("inventory");
+    run_turn(&service, "/review the diff", "message-1").await;
+    let messages = service.messages().await.expect("messages");
+
+    assert_eq!(
+        inventory.skills,
+        vec![SkillSummary {
+            name: "review".to_string(),
+            description: "Review code.".to_string(),
+        }]
+    );
+    assert_matches!(
+        &messages[2].payload,
+        Some(agent_message::Payload::Chat(ChatRecord {
+            message: Some(chat_record::Message::User(UserMessage { content, .. })),
+            display: Some(display),
+            ..
+        })) if display == "$review" && content.ends_with("Follow the checklist.\n</skill>")
+    );
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn inventory_lists_one_line_skill_descriptions_within_its_budget() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let tool_executor = DirectToolExecutor::new(Vec::new());
+    let agent = ReactAgent::new(
+        ScriptedModel::new([]),
+        test_provider(DEFAULT_CONTEXT_WINDOW).await,
+        None,
+        SummaryCompactorFactory,
+        &tool_executor,
+        system_prompt(),
+        ReactAgentConfig::default(),
+    )
+    .expect("create agent");
+    let long = Skill {
+        name: "review".to_string(),
+        description: format!("Review\n  code. {}", "é".repeat(2000)),
+        body: "Follow the checklist.".to_string(),
+        path: directory.path().join("commands/review.md"),
+        disable_model_invocation: true,
+    };
+    let filler = Skill {
+        name: "s".to_string(),
+        description: "y".repeat(MAX_SKILL_DESCRIPTION_CHARS),
+        body: "body".to_string(),
+        path: directory.path().join("skills/s/SKILL.md"),
+        disable_model_invocation: true,
+    };
+    let skills = [vec![long], vec![filler; 2000]].concat();
+    let (service, runtime) = ReactAgentService::start(
+        agent,
+        Box::new(tool_executor),
+        Box::new(InMemoryStore::default()),
+        "session",
+        AgentApprovalMode::Auto,
+        skills,
+        Vec::new(),
+        None,
+        tokio::sync::broadcast::channel(1024).0,
+        None,
+        Vec::new(),
+    )
+    .await
+    .expect("create service");
+    let runtime = tokio::spawn(runtime);
+
+    let inventory = service.inspect_tools(false).await.expect("inventory");
+    let next_entry = prost::Message::encoded_len(&ToolInventory {
+        skills: inventory.skills[1..2].to_vec(),
+        ..ToolInventory::default()
+    });
+
+    assert!(inventory.skills[0]
+        .description
+        .starts_with("Review code. ééé"));
+    assert_eq!(
+        inventory.skills[0].description.chars().count(),
+        MAX_SKILL_DESCRIPTION_CHARS
+    );
+    assert!(inventory.skills.len() < 2001);
+    assert!(prost::Message::encoded_len(&inventory) <= MAX_SKILL_SUMMARY_BYTES);
+    assert!(prost::Message::encoded_len(&inventory) + next_entry > MAX_SKILL_SUMMARY_BYTES);
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn toggling_a_tool_reports_an_inventory_that_keeps_skills() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let tool_executor = DirectToolExecutor::new(vec![Arc::new(
+        crate::tools::BashTool::new(workspace.path()).expect("bash"),
+    )]);
+    let agent = ReactAgent::new(
+        ScriptedModel::new([]),
+        test_provider(DEFAULT_CONTEXT_WINDOW).await,
+        None,
+        SummaryCompactorFactory,
+        &tool_executor,
+        system_prompt(),
+        ReactAgentConfig::default(),
+    )
+    .expect("create agent");
+    let (service, runtime) = ReactAgentService::start(
+        agent,
+        Box::new(tool_executor),
+        Box::new(InMemoryStore::default()),
+        "session",
+        AgentApprovalMode::Auto,
+        vec![Skill {
+            name: "review".to_string(),
+            description: "Review code.".to_string(),
+            body: "Follow the checklist.".to_string(),
+            path: std::path::PathBuf::from("skills/review/SKILL.md"),
+            disable_model_invocation: false,
+        }],
+        Vec::new(),
+        None,
+        tokio::sync::broadcast::channel(1024).0,
+        None,
+        Vec::new(),
+    )
+    .await
+    .expect("create service");
+    let runtime = tokio::spawn(runtime);
+    let mut events = service.events();
+
+    service
+        .set_tool_enabled(SetToolEnabled {
+            name: "bash".to_string(),
+            enabled: false,
+        })
+        .await
+        .expect("disable bash");
+    // `set_tool_enabled` publishes the inventory before it returns.
+    let inventory = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            ReactServiceEvent::ToolInventory(inventory) => Some(inventory),
+            _ => None,
+        })
+        .expect("tool inventory event");
+
+    assert!(!inventory.tools[0].enabled);
+    assert_eq!(
+        inventory.skills,
+        vec![SkillSummary {
+            name: "review".to_string(),
+            description: "Review code.".to_string(),
+        }]
+    );
+    close_service(&service, runtime).await;
 }
 
 #[tokio::test]
@@ -2252,7 +2976,7 @@ async fn failed_reply_append_leaves_the_input_unfinished() {
             inbox: inbox.clone(),
         }),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -2784,10 +3508,12 @@ async fn inbox_read_recovery_precedes_resuming_an_unfinished_turn() {
     );
     let mut model = ScriptedModel::new([ModelResponse::Completion(completion("resumed"))]);
     let mut requests = model.requests();
+    let mut unfinished = user_entry("unfinished", "user-1");
+    unfinished.turn_id = Some("running-turn".into());
     let (service, runtime, mut events) = spawn_inbox_service(
         inbox.with_unfinished_turn(),
         model,
-        initialized_trace(vec![user_entry("unfinished", "user-1")]),
+        initialized_trace(vec![unfinished]),
     )
     .await;
     let started = Instant::now();
@@ -2808,6 +3534,10 @@ async fn inbox_read_recovery_precedes_resuming_an_unfinished_turn() {
     );
     let history = service.messages().await.expect("resumed history");
     assert_eq!(user_contents(&history), ["unfinished", "queued"]);
+    assert_eq!(
+        turn_of(&history, "durable-2").as_deref(),
+        Some("running-turn")
+    );
     assert_final_answer(&history, "resumed");
     assert_eq!(requests.seen().len(), 1);
     close_service(&service, runtime).await;
@@ -3000,6 +3730,74 @@ async fn closing_mid_turn_parks_it_without_a_turn_end_record() {
     )));
 }
 
+fn traced_user(id: &str, origin: &str) -> AgentMessage {
+    let mut entry = user_entry(id, id);
+    entry
+        .metadata
+        .get_or_insert_with(Default::default)
+        .input_trace_parents = vec![origin.to_string()];
+    entry
+}
+
+#[tokio::test]
+async fn a_turn_links_all_coalesced_inputs_and_inputs_admitted_between_steps() {
+    let (inbox, _attempts) = RetryInbox::new(
+        [],
+        vec![
+            traced_user("first", "span-1"),
+            traced_user("second", "span-2"),
+        ],
+    );
+    let (started, mut requested) = mpsc::unbounded_channel();
+    let (finish, delayed) = oneshot::channel();
+    let model = ScriptedModel::new([
+        ModelResponse::Delayed {
+            started,
+            completion: delayed,
+        },
+        ModelResponse::Completion(completion("done")),
+    ]);
+    let (service, runtime, mut events) =
+        spawn_inbox_service(inbox.clone(), model, initialized_trace(Vec::new())).await;
+    requested.recv().await.expect("first generation");
+    service
+        .accept(traced_user("third", "span-3"))
+        .await
+        .expect("admit during generation");
+    finish
+        .send(completion("first answer"))
+        .expect("complete generation");
+    wait_for_turn(&mut events).await;
+    assert_eq!(
+        *inbox.linked_origins.lock().expect("links"),
+        ["span-1", "span-2", "span-3"]
+    );
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn resumed_turn_links_to_its_persisted_inputs() {
+    let (inbox, _attempts) = RetryInbox::new([], Vec::new());
+    let inbox = inbox.with_unfinished_turn();
+    let mut earlier = traced_user("earlier", "prior-turn");
+    earlier.turn_id = Some("finished".to_string());
+    let mut pending = traced_user("pending", "unfinished-turn");
+    pending.turn_id = Some("active".to_string());
+    let model = ScriptedModel::new([ModelResponse::Completion(completion("done"))]);
+    let (service, runtime, mut events) = spawn_inbox_service(
+        inbox.clone(),
+        model,
+        initialized_trace(vec![earlier, pending]),
+    )
+    .await;
+    wait_for_turn(&mut events).await;
+    assert_eq!(
+        *inbox.linked_origins.lock().expect("links"),
+        ["unfinished-turn"]
+    );
+    close_service(&service, runtime).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn inbox_read_recovery_of_non_model_input_preserves_resuming_an_unfinished_turn() {
     let extension = AgentMessage {
@@ -3110,7 +3908,7 @@ async fn service_closes_after_input_persistence_failure() {
         Box::new(tool_executor),
         Box::new(FailingStore::user_append()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -3305,19 +4103,11 @@ async fn interrupt_runs_queued_input_as_the_next_turn() {
     let mut events = service.events();
 
     service
-        .execute(user_message(
-            "first".to_string(),
-            "user-1".to_string(),
-            None,
-        ))
+        .execute(traced_user("first", "span-1"))
         .expect("first input");
     started_receiver.recv().await.expect("model starts");
     service
-        .execute(user_message(
-            "second".to_string(),
-            "user-2".to_string(),
-            None,
-        ))
+        .execute(traced_user("second", "span-2"))
         .expect("queued input");
     service.interrupt().expect("interrupt");
     let interrupted = wait_for_turn(&mut events).await;
@@ -3327,7 +4117,7 @@ async fn interrupt_runs_queued_input_as_the_next_turn() {
             .find(|event| matches!(event, ReactServiceEvent::TurnInterrupted)),
         Some(_)
     );
-    wait_for_turn(&mut events).await;
+    let completed = wait_for_turn(&mut events).await;
 
     let entries = service.messages().await.expect("service messages");
     assert_eq!(
@@ -3340,8 +4130,277 @@ async fn interrupt_runs_queued_input_as_the_next_turn() {
             .collect::<Vec<_>>(),
         vec!["first", "second"]
     );
+    let first = turn_of(&entries, "first").expect("interrupted turn ID");
+    let second = turn_of(&entries, "second").expect("next turn ID");
+    assert_ne!(first, second);
+    assert!(interrupted.iter().any(|event| matches!(event,
+        ReactServiceEvent::TurnStarted { turn_id: Some(id) } if id == &first)));
+    assert!(completed.iter().any(|event| matches!(event,
+        ReactServiceEvent::TurnStarted { turn_id: Some(id) } if id == &second)));
+    assert_eq!(crate::turn_trace::active_turn_origins(&entries), ["span-2"]);
     assert_final_answer(&entries, "second completed");
     assert_eq!(requests.seen().len(), 2);
+    close_service(&service, runtime).await;
+}
+
+fn follow_up(id: &str) -> AgentMessage {
+    AgentMessage {
+        follow_up: true,
+        ..user_entry(id, id)
+    }
+}
+
+fn last_user(request: &CompletionRequest) -> Option<&str> {
+    match request.messages.last() {
+        Some(chat_record::Message::User(user)) => Some(user.content.as_str()),
+        _ => None,
+    }
+}
+
+/// A local session whose turn for "first" is waiting on its model call.
+struct QueueTest {
+    service: ReactAgentServiceHandle,
+    runtime: tokio::task::JoinHandle<()>,
+    events: broadcast::Receiver<ReactServiceEvent>,
+    requests: RecordedRequests,
+    waiting: Option<oneshot::Sender<Completion>>,
+    _directory: tempfile::TempDir,
+}
+
+impl QueueTest {
+    /// `later` scripts the model's answers after the one it is waiting on.
+    async fn start(later: &[&str], config: ReactAgentConfig) -> Self {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let (started, mut started_receiver) = mpsc::unbounded_channel();
+        let (answer, waiting) = oneshot::channel();
+        let waiting = ModelResponse::Delayed {
+            started,
+            completion: waiting,
+        };
+        let later = later
+            .iter()
+            .map(|text| ModelResponse::Completion(completion(text)));
+        let mut model = ScriptedModel::new(std::iter::once(waiting).chain(later));
+        let requests = model.requests();
+        let (service, runtime) = spawn_service(
+            &directory.path().join("react.db"),
+            directory.path(),
+            true,
+            model,
+            Vec::new(),
+            config,
+        )
+        .await;
+        service.open().await.expect("open service");
+        let events = service.events();
+        service
+            .execute(user_entry("first", "first"))
+            .expect("first input");
+        started_receiver.recv().await.expect("model starts");
+        Self {
+            service,
+            runtime,
+            events,
+            requests,
+            waiting: Some(answer),
+            _directory: directory,
+        }
+    }
+
+    async fn queue(&self, inputs: impl IntoIterator<Item = AgentMessage>) {
+        for input in inputs {
+            self.service.accept(input).await.expect("queued input");
+        }
+    }
+
+    /// Answer the model call the first turn is waiting on.
+    fn answer(&mut self, completion: Completion) {
+        let waiting = self.waiting.take().expect("one waiting call");
+        waiting.send(completion).expect("answer");
+    }
+
+    /// What each model request ended with, after `turns` more turns finish.
+    async fn prompts_after(&mut self, turns: usize) -> Vec<Option<String>> {
+        for _ in 0..turns {
+            wait_for_turn(&mut self.events).await;
+        }
+        let prompts = self.requests.seen().iter().map(last_user);
+        prompts.map(|prompt| prompt.map(str::to_string)).collect()
+    }
+}
+
+fn prompts(expected: &[&str]) -> Vec<Option<String>> {
+    expected.iter().map(|text| Some(text.to_string())).collect()
+}
+
+#[tokio::test]
+async fn steering_joins_the_turn_first_and_follow_ups_continue_it_one_at_a_time() {
+    let mut test =
+        QueueTest::start(&["steered", "after one", "after two"], Default::default()).await;
+    test.queue([
+        follow_up("one"),
+        follow_up("two"),
+        user_entry("steer", "steer"),
+    ])
+    .await;
+    test.answer(completion("first answer"));
+
+    assert_eq!(
+        test.prompts_after(1).await,
+        prompts(&["first", "steer", "one", "two"])
+    );
+    let entries = test.service.messages().await.expect("service messages");
+    assert_eq!(turn_of(&entries, "first"), turn_of(&entries, "two"));
+    close_service(&test.service, test.runtime).await;
+}
+
+#[tokio::test]
+async fn withdrawn_input_never_reaches_the_model_and_a_taken_one_cannot_be_withdrawn() {
+    let mut test = QueueTest::start(&["steered"], Default::default()).await;
+    test.queue([follow_up("later"), user_entry("steer", "steer")])
+        .await;
+    let service = test.service.clone();
+    let withdraw = |id: &str| service.withdraw(id.to_string());
+
+    assert!(withdraw("later").await.expect("withdraw"));
+    assert!(!withdraw("later").await.expect("again"));
+    test.answer(completion("first answer"));
+    assert_eq!(test.prompts_after(1).await, prompts(&["first", "steer"]));
+    // The turn took the steering input, so it is no longer anyone's to withdraw.
+    assert!(!withdraw("steer").await.expect("taken"));
+    close_service(&test.service, test.runtime).await;
+}
+
+#[tokio::test]
+async fn interrupt_runs_queued_follow_ups_one_at_a_time_in_the_next_turn() {
+    let mut test = QueueTest::start(&["after one", "after two"], Default::default()).await;
+    test.queue([follow_up("one"), follow_up("two")]).await;
+    test.service.interrupt().expect("interrupt");
+
+    assert_eq!(
+        test.prompts_after(2).await,
+        prompts(&["first", "one", "two"])
+    );
+    let entries = test.service.messages().await.expect("service messages");
+    assert_ne!(turn_of(&entries, "first"), turn_of(&entries, "one"));
+    close_service(&test.service, test.runtime).await;
+}
+
+#[tokio::test]
+async fn inputs_a_turn_gave_back_are_handed_out_again_ahead_of_the_rest() {
+    let mut queue = InputQueue::new("session", None);
+    queue.push(user_entry("later", "later"));
+
+    queue.restore(vec![user_entry("lost", "lost")]);
+
+    let again = queue.take(Admit::Steering).await.expect("take");
+    assert_eq!(
+        again,
+        [user_entry("lost", "lost"), user_entry("later", "later")]
+    );
+}
+
+#[tokio::test]
+async fn an_inbox_input_handed_to_a_turn_cannot_be_withdrawn() {
+    let (inbox, _attempts) = RetryInbox::new([], vec![user_entry("hello", "hello")]);
+    let mut queue = InputQueue::new("session", Some(inbox.clone()));
+
+    let handed = queue.take(Admit::Steering).await.expect("inbox read");
+
+    assert_eq!(handed.len(), 1);
+    assert!(!queue.withdraw("hello").await.expect("withdraw"));
+    assert_eq!(inbox.pending.borrow().len(), 1);
+}
+
+#[tokio::test]
+async fn steering_queued_during_invalid_tool_arguments_reaches_the_next_request() {
+    let mut test = QueueTest::start(&["done"], Default::default()).await;
+    test.queue([user_entry("steer", "steer")]).await;
+    test.answer(read_tool_completion("call-1", "{not json"));
+
+    assert_eq!(test.prompts_after(1).await, prompts(&["first", "steer"]));
+    close_service(&test.service, test.runtime).await;
+}
+
+#[tokio::test]
+async fn follow_up_queued_on_the_last_iteration_starts_the_next_turn() {
+    let config = ReactAgentConfig {
+        max_iterations: 1,
+        ..ReactAgentConfig::default()
+    };
+    let mut test = QueueTest::start(&["follow-up answer"], config).await;
+    test.queue([follow_up("later")]).await;
+    test.answer(completion("first answer"));
+
+    assert_eq!(test.prompts_after(2).await, prompts(&["first", "later"]));
+    let entries = test.service.messages().await.expect("service messages");
+    assert_ne!(turn_of(&entries, "first"), turn_of(&entries, "later"));
+    close_service(&test.service, test.runtime).await;
+}
+
+#[tokio::test]
+async fn a_withdrawal_waiting_on_the_turns_write_lands_and_the_follow_up_never_runs() {
+    let (inbox, _attempts) = RetryInbox::new([], vec![user_entry("hello", "hello")]);
+    let (started, mut requested) = mpsc::unbounded_channel();
+    let (finish, delayed) = oneshot::channel();
+    let mut model = ScriptedModel::new([ModelResponse::Delayed {
+        started,
+        completion: delayed,
+    }]);
+    let mut requests = model.requests();
+    let (service, runtime, mut events) =
+        spawn_inbox_service(inbox.clone(), model, initialized_trace(Vec::new())).await;
+    requested.recv().await.expect("first generation");
+
+    service
+        .accept(follow_up("later"))
+        .await
+        .expect("queued follow-up");
+    // The withdrawal can land only once the turn has written its answer.
+    let answer = async {
+        inbox.withdrawing.notified().await;
+        finish
+            .send(completion("first answer"))
+            .expect("complete generation");
+    };
+    let (withdrawn, ()) = tokio::join!(service.withdraw("later".to_string()), answer);
+    assert!(withdrawn.expect("withdraw"));
+    wait_for_turn(&mut events).await;
+
+    assert_eq!(requests.seen().len(), 1);
+    assert!(inbox.pending.borrow().is_empty());
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn a_failed_inbox_read_mid_turn_neither_fails_the_turn_nor_loses_the_follow_up() {
+    let (inbox, _attempts) = RetryInbox::new(
+        [Ok(()), inbox_read_failure()],
+        vec![user_entry("hello", "hello"), follow_up("later")],
+    );
+    let mut model = ScriptedModel::new([
+        ModelResponse::Completion(completion("first answer")),
+        ModelResponse::Completion(completion("follow-up answer")),
+    ]);
+    let mut requests = model.requests();
+    let (service, runtime, mut events) =
+        spawn_inbox_service(inbox.clone(), model, initialized_trace(Vec::new())).await;
+
+    // The read after the first answer fails, so the follow-up starts the next turn.
+    let mut received = wait_for_turn(&mut events).await;
+    received.extend(wait_for_turn(&mut events).await);
+
+    assert_matches!(
+        received
+            .iter()
+            .find(|event| matches!(event, ReactServiceEvent::TurnError(_))),
+        None
+    );
+    assert_eq!(
+        requests.seen().iter().map(last_user).collect::<Vec<_>>(),
+        [Some("hello"), Some("later")]
+    );
+    assert!(inbox.pending.borrow().is_empty());
     close_service(&service, runtime).await;
 }
 
@@ -3881,6 +4940,18 @@ async fn close_if_idle_yields_to_a_queued_input_and_closes_once_idle() {
     })
     .await
     .expect("closed event reaches attached streams");
+
+    let (reopened, runtime) = spawn_service(
+        &database,
+        directory.path(),
+        false,
+        ScriptedModel::new([]),
+        Vec::new(),
+        ReactAgentConfig::default(),
+    )
+    .await;
+    assert_final_answer(&reopened.messages().await.expect("saved history"), "done");
+    close_service(&reopened, runtime).await;
 }
 
 #[tokio::test]
@@ -3901,7 +4972,7 @@ async fn close_if_idle_rejects_input_queued_after_the_close_request() {
         Box::new(tool_executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -4024,7 +5095,7 @@ async fn abandon_rejects_only_client_inputs_not_skill_context_or_task_results() 
         Box::new(tool_executor),
         Box::new(store),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         vec![Skill {
             name: "review".to_string(),
             description: "Review code.".to_string(),
@@ -4524,7 +5595,7 @@ async fn approval_mode_applies_only_after_it_is_saved() {
         .failing
         .store(true, std::sync::atomic::Ordering::SeqCst);
     assert_matches!(
-        service.set_approval_mode(AgentApprovalMode::Auto).await,
+        service.set_approval_mode(AgentApprovalMode::Bypass).await,
         Err(ReactServiceError::Store(_))
     );
     assert!(
@@ -4535,7 +5606,7 @@ async fn approval_mode_applies_only_after_it_is_saved() {
         .failing
         .store(false, std::sync::atomic::Ordering::SeqCst);
     service
-        .set_approval_mode(AgentApprovalMode::Auto)
+        .set_approval_mode(AgentApprovalMode::Bypass)
         .await
         .expect("saved mode");
     wait_for_turn(&mut events).await;
@@ -4543,7 +5614,7 @@ async fn approval_mode_applies_only_after_it_is_saved() {
 
     assert_eq!(
         *modes.saved.lock().expect("saved modes"),
-        [AgentApprovalMode::Auto]
+        [AgentApprovalMode::Bypass]
     );
     let entries = load_entries(&database, directory.path()).await;
     assert!(entries.iter().any(|entry| matches!(
@@ -4595,7 +5666,7 @@ async fn approval_mode_change_updates_active_tool_permissions() {
         Err(ReactServiceError::ConversationBusy)
     );
     service
-        .set_approval_mode(AgentApprovalMode::Auto)
+        .set_approval_mode(AgentApprovalMode::Bypass)
         .await
         .expect("change approval mode");
     let completed = wait_for_turn(&mut events).await;
@@ -4671,7 +5742,7 @@ async fn direct_calls_execute_registered_host_tools() {
 async fn direct_calls_reject_unregistered_tools() {
     let executor = DirectToolExecutor::new(Vec::new());
     let context = ExecutionContext::new(
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         None,
         TaskManagerHandle::closed(),
         None,
@@ -4763,7 +5834,7 @@ async fn direct_calls_in_one_batch_run_in_order() {
         crate::tools::BashTool::new(workspace.path()).expect("workspace is valid"),
     )]);
     let context = ExecutionContext::new(
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         None,
         TaskManagerHandle::closed(),
         None,
@@ -4797,7 +5868,7 @@ async fn tool_execution_outlives_its_executor() {
     let execution = {
         let executor = DirectToolExecutor::new(vec![Arc::new(PermissionTool)]);
         let context = ExecutionContext::new(
-            AgentApprovalMode::Auto,
+            AgentApprovalMode::Bypass,
             None,
             TaskManagerHandle::closed(),
             None,
@@ -4887,6 +5958,10 @@ async fn direct_tool_call_requests_approval_without_starting_a_turn() {
     });
     let approval = next_approval(&mut events).await;
     assert!(!service.is_busy());
+    assert!(!service
+        .close_if_idle()
+        .await
+        .expect("approval keeps worker alive"));
     assert!(service
         .respond_to_hitl(approval.id, true, ApprovalSource::Manual)
         .await
@@ -4934,6 +6009,10 @@ async fn interrupting_the_model_does_not_interrupt_a_direct_tool_call() {
     let request = tool_requests.recv().await.expect("direct call started");
     service.interrupt().expect("interrupt model");
     wait_for_turn(&mut events).await;
+    assert!(!service
+        .close_if_idle()
+        .await
+        .expect("direct call keeps worker alive"));
     request
         .response
         .send(ToolOutput::success("done"))
@@ -4957,7 +6036,7 @@ async fn direct_tool_call_returns_task_started_and_preserves_task_completion() {
         ))]),
         vec![Box::new(CompletingDetachedTool { started })],
         ReactAgentConfig::default(),
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
     )
     .await;
     let before = service.messages().await.expect("messages");
@@ -5715,7 +6794,7 @@ async fn forked_session_deduplicates_the_prefix_and_accepts_the_abandoned_suffix
         Box::new(tool_executor),
         Box::new(store),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -5770,7 +6849,7 @@ async fn forked_session_deduplicates_the_prefix_and_accepts_the_abandoned_suffix
         Box::new(tool_executor),
         Box::new(store),
         "forked",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -5852,7 +6931,7 @@ async fn service_creation_error(database: &Path, workspace: &Path) -> ReactServi
         Box::new(tool_executor),
         store,
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -5882,7 +6961,7 @@ async fn spawn_service(
         model,
         tools,
         config,
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
     )
     .await
 }
@@ -5896,11 +6975,18 @@ async fn spawn_service_with_mode(
     config: ReactAgentConfig,
     approval_mode: impl Into<SessionApprovalMode>,
 ) -> (ReactAgentServiceHandle, tokio::task::JoinHandle<()>) {
-    let approval_mode: SessionApprovalMode = approval_mode.into();
-    let store = Box::new(
-        SQLiteStore::open(database, "session", workspace, create, false)
-            .expect("open SQLite store"),
-    );
+    let store = SQLiteStore::open(database, "session", workspace, create, false).expect("store");
+    start_service(store, model, tools, config, approval_mode.into(), vec![]).await
+}
+
+async fn start_service(
+    store: SQLiteStore,
+    model: ScriptedModel,
+    tools: Vec<Box<dyn AnyTool>>,
+    config: ReactAgentConfig,
+    approval_mode: SessionApprovalMode,
+    hooks: Vec<Box<dyn ContextHooks>>,
+) -> (ReactAgentServiceHandle, tokio::task::JoinHandle<()>) {
     let tools = tools.into_iter().map(Arc::from).collect();
     let tool_executor = DirectToolExecutor::new(tools);
     let provider = model.provider().await;
@@ -5917,11 +7003,11 @@ async fn spawn_service_with_mode(
     let (service, runtime) = ReactAgentService::start(
         agent,
         Box::new(tool_executor),
-        store,
+        Box::new(store),
         "session",
         approval_mode,
         Vec::new(),
-        Vec::new(),
+        hooks,
         None,
         tokio::sync::broadcast::channel(1024).0,
         None,
@@ -6077,9 +7163,17 @@ impl ContextHooks for TurnRecorder {
         &'a self,
         history: &'a [AgentMessage],
         _turn: TurnEnd<'a>,
-    ) -> BoxFuture<'a, ()> {
+    ) -> BoxFuture<'a, Vec<AgentMessage>> {
         let _ = self.calls.send(history.len());
-        Box::pin(async {})
+        Box::pin(async {
+            ["after-1", "after-2"]
+                .map(|id| AgentMessage {
+                    id: id.into(),
+                    payload: Some(agent_message::Payload::Log(LogRecord::default())),
+                    ..AgentMessage::default()
+                })
+                .into()
+        })
     }
 }
 
@@ -6089,14 +7183,15 @@ async fn hooks_hear_on_turn_end_only_after_a_clean_turn() {
     let (model_started, mut started) = mpsc::unbounded_channel();
     let (_complete, completion_receiver) = oneshot::channel();
     let tool_executor = DirectToolExecutor::new(Vec::new());
+    let model = ScriptedModel::new([
+        ModelResponse::Completion(completion("done")),
+        ModelResponse::Delayed {
+            started: model_started,
+            completion: completion_receiver,
+        },
+    ]);
     let agent = ReactAgent::new(
-        ScriptedModel::new([
-            ModelResponse::Completion(completion("done")),
-            ModelResponse::Delayed {
-                started: model_started,
-                completion: completion_receiver,
-            },
-        ]),
+        model,
         test_provider(DEFAULT_CONTEXT_WINDOW).await,
         None,
         SummaryCompactorFactory,
@@ -6110,7 +7205,7 @@ async fn hooks_hear_on_turn_end_only_after_a_clean_turn() {
         Box::new(tool_executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         vec![Box::new(TurnRecorder { calls })],
         None,
@@ -6123,8 +7218,11 @@ async fn hooks_hear_on_turn_end_only_after_a_clean_turn() {
     let runtime = tokio::spawn(runtime);
 
     run_turn(&service, "hello", "user-1").await;
-    // The context window, the user message and the reply.
+    // The context window, the input, and the reply.
     assert_eq!(finished.try_recv().expect("clean turn finished"), 3);
+    let history = service.messages().await.expect("history after clean turn");
+    let ids: Vec<_> = history[3..].iter().map(|entry| entry.id.as_str()).collect();
+    assert_eq!(ids, ["after-1", "after-2"]);
 
     let mut events = service.events();
     service.compact().await.expect("compact between turns");
@@ -6307,7 +7405,7 @@ impl crate::tools::Tool for ChildApprovalTool {
         context: &ExecutionContext,
     ) -> Result<ToolOutput, crate::tools::ToolError> {
         let child = ExecutionContext::new(
-            AgentApprovalMode::Auto,
+            AgentApprovalMode::Bypass,
             None,
             TaskManagerHandle::closed(),
             Some(context),
@@ -6355,7 +7453,7 @@ async fn automatic_mode_releases_child_approval_while_parent_is_idle() {
         Err(ReactServiceError::ConversationBusy)
     );
     service
-        .set_approval_mode(AgentApprovalMode::Auto)
+        .set_approval_mode(AgentApprovalMode::Bypass)
         .await
         .expect("automatic mode");
     let output = tokio::time::timeout(Duration::from_secs(5), call)
@@ -6595,7 +7693,7 @@ async fn auto_mode_leaves_an_always_asking_call_to_a_person() {
             message: AssistantMessage {
                 tool_calls: vec![
                     tool_call("call-1", "permission"),
-                    tool_call("call-2", "escalate"),
+                    tool_call("call-2", "request_on_behalf"),
                 ],
                 ..AssistantMessage::default()
             },
@@ -6611,7 +7709,7 @@ async fn auto_mode_leaves_an_always_asking_call_to_a_person() {
         model,
         vec![Box::new(PermissionTool), Box::new(AskingTool)],
         ReactAgentConfig::default(),
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
     )
     .await;
     let mut events = service.events();
@@ -6627,7 +7725,7 @@ async fn auto_mode_leaves_an_always_asking_call_to_a_person() {
     wait_for_turn(&mut events).await;
 
     let entries = service.messages().await.expect("messages");
-    assert_eq!(tool_contents(&entries), ["true", "escalated"]);
+    assert_eq!(tool_contents(&entries), ["true", "acting on your behalf"]);
     close_service(&service, runtime).await;
 }
 
@@ -6635,7 +7733,7 @@ async fn auto_mode_leaves_an_always_asking_call_to_a_person() {
 async fn switching_to_auto_mode_leaves_an_always_asking_call_pending() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let model = ScriptedModel::new([
-        ModelResponse::Completion(tool_completion("call-1", "escalate")),
+        ModelResponse::Completion(tool_completion("call-1", "request_on_behalf")),
         ModelResponse::Completion(completion("done")),
     ]);
     let (service, runtime) = spawn_service_with_mode(
@@ -6655,7 +7753,7 @@ async fn switching_to_auto_mode_leaves_an_always_asking_call_pending() {
     assert_eq!(next_approval(&mut events).await.id, "call-1");
 
     service
-        .set_approval_mode(AgentApprovalMode::Auto)
+        .set_approval_mode(AgentApprovalMode::Bypass)
         .await
         .expect("switch to auto mode");
     assert!(service
@@ -6684,14 +7782,14 @@ async fn a_direct_call_of_an_always_asking_tool_asks_in_auto_mode() {
         ScriptedModel::new([]),
         vec![Box::new(AskingTool)],
         ReactAgentConfig::default(),
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
     )
     .await;
     let mut events = service.events();
     let caller = service.clone();
     let call = tokio::spawn(async move {
         caller
-            .call_tool("escalate".to_string(), "{}".to_string())
+            .call_tool("request_on_behalf".to_string(), "{}".to_string())
             .await
     });
 
@@ -6702,7 +7800,7 @@ async fn a_direct_call_of_an_always_asking_tool_asks_in_auto_mode() {
         .expect("approve"));
 
     let output = call.await.expect("caller").expect("tool output");
-    assert_eq!(output.content, "escalated");
+    assert_eq!(output.content, "acting on your behalf");
     close_service(&service, runtime).await;
 }
 
@@ -6710,7 +7808,7 @@ async fn a_direct_call_of_an_always_asking_tool_asks_in_auto_mode() {
 async fn a_remembered_approval_cannot_answer_an_always_asking_call() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let model = ScriptedModel::new([
-        ModelResponse::Completion(tool_completion("call-1", "escalate")),
+        ModelResponse::Completion(tool_completion("call-1", "request_on_behalf")),
         ModelResponse::Completion(completion("done")),
     ]);
     let (service, runtime) = spawn_service_with_mode(
@@ -6746,6 +7844,255 @@ async fn a_remembered_approval_cannot_answer_an_always_asking_call() {
     wait_for_turn(&mut events).await;
 
     let entries = service.messages().await.expect("messages");
-    assert_eq!(tool_contents(&entries), ["escalated"]);
+    assert_eq!(tool_contents(&entries), ["acting on your behalf"]);
+    close_service(&service, runtime).await;
+}
+
+fn approval_sources(entries: &[AgentMessage]) -> Vec<ApprovalSource> {
+    entries
+        .iter()
+        .filter_map(|entry| match &entry.payload {
+            Some(agent_message::Payload::ToolApproval(record)) => Some(record.source()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn auto_mode_runs_calls_the_classifier_allows_without_asking() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let database = directory.path().join("react.db");
+    let model = ScriptedModel::new([
+        ModelResponse::Completion(tool_completion("call-1", "permission")),
+        ModelResponse::Completion(completion(r#"{"decision": "allow"}"#)),
+        ModelResponse::Completion(completion("done")),
+    ]);
+    let (service, runtime) = spawn_service_with_mode(
+        &database,
+        directory.path(),
+        true,
+        model,
+        vec![Box::new(PermissionTool)],
+        ReactAgentConfig::default(),
+        AgentApprovalMode::Auto,
+    )
+    .await;
+    service.open().await.expect("open service");
+    let mut events = service.events();
+
+    service
+        .execute(user_message(
+            "check".to_string(),
+            "user-1".to_string(),
+            None,
+        ))
+        .expect("execute turn");
+    let completed = wait_for_turn(&mut events).await;
+
+    assert!(!completed
+        .iter()
+        .any(|event| matches!(event, ReactServiceEvent::HitlRequest(_))));
+    let entries = service.messages().await.expect("service messages");
+    assert_eq!(tool_contents(&entries), ["false"]);
+    assert_eq!(
+        approval_sources(&entries),
+        [ApprovalSource::Unspecified, ApprovalSource::Classifier]
+    );
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn auto_mode_asks_the_classifier_on_the_provider_the_session_uses() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let database = directory.path().join("react.db");
+    let mut model = ScriptedModel::new([
+        ModelResponse::Completion(tool_completion("call-1", "permission")),
+        ModelResponse::Completion(completion(r#"{"decision": "allow"}"#)),
+        ModelResponse::Completion(completion("done")),
+    ]);
+    let mut requests = model.requests();
+    let (service, runtime) = spawn_service_with_mode(
+        &database,
+        directory.path(),
+        true,
+        model,
+        vec![Box::new(PermissionTool)],
+        ReactAgentConfig::default(),
+        AgentApprovalMode::Auto,
+    )
+    .await;
+    service.open().await.expect("open service");
+    service
+        .set_inference_config(mirror_protocol::InferenceConfig {
+            model: "claude-opus-5-5".to_string(),
+            api: Some("anthropic-messages".to_string()),
+            context_window: Some(200_000),
+            ..Default::default()
+        })
+        .await
+        .expect("select an Anthropic model");
+    let mut events = service.events();
+
+    service
+        .execute(user_message(
+            "check".to_string(),
+            "user-1".to_string(),
+            None,
+        ))
+        .expect("execute turn");
+    wait_for_turn(&mut events).await;
+
+    assert_eq!(
+        requests.seen()[1].inference,
+        Some(mirror_protocol::InferenceConfig {
+            model: "claude-sonnet-5-5".to_string(),
+            api: Some("anthropic-messages".to_string()),
+            reasoning_effort: Some("low".to_string()),
+            ..Default::default()
+        })
+    );
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn auto_mode_returns_blocked_calls_to_the_model_with_a_reason() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let database = directory.path().join("react.db");
+    let model = ScriptedModel::new([
+        ModelResponse::Completion(tool_completion("call-1", "permission")),
+        ModelResponse::Completion(completion(r#"{"decision": "block"}"#)),
+        ModelResponse::Completion(completion("done")),
+    ]);
+    let (service, runtime) = spawn_service_with_mode(
+        &database,
+        directory.path(),
+        true,
+        model,
+        vec![Box::new(PermissionTool)],
+        ReactAgentConfig::default(),
+        AgentApprovalMode::Auto,
+    )
+    .await;
+    service.open().await.expect("open service");
+    let mut events = service.events();
+
+    service
+        .execute(user_message(
+            "check".to_string(),
+            "user-1".to_string(),
+            None,
+        ))
+        .expect("execute turn");
+    let completed = wait_for_turn(&mut events).await;
+
+    assert!(!completed
+        .iter()
+        .any(|event| matches!(event, ReactServiceEvent::HitlRequest(_))));
+    let entries = service.messages().await.expect("service messages");
+    assert_matches!(
+        tool_contents(&entries).as_slice(),
+        [content] if content.contains("safety check blocked this action")
+    );
+    assert_eq!(
+        approval_outcomes(&entries),
+        [
+            ("call-1", ToolApprovalOutcome::Requested),
+            ("call-1", ToolApprovalOutcome::Denied),
+        ]
+    );
+    assert_eq!(
+        approval_sources(&entries),
+        [ApprovalSource::Unspecified, ApprovalSource::Classifier]
+    );
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn auto_mode_asks_a_person_after_three_blocks_in_a_row() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let database = directory.path().join("react.db");
+    let block = || ModelResponse::Completion(completion(r#"{"decision": "block"}"#));
+    let model = ScriptedModel::new([
+        ModelResponse::Completion(tool_completion("call-1", "permission")),
+        block(),
+        ModelResponse::Completion(tool_completion("call-2", "permission")),
+        block(),
+        ModelResponse::Completion(tool_completion("call-3", "permission")),
+        block(),
+        ModelResponse::Completion(tool_completion("call-4", "permission")),
+        block(),
+        ModelResponse::Completion(completion("done")),
+    ]);
+    let (service, runtime) = spawn_service_with_mode(
+        &database,
+        directory.path(),
+        true,
+        model,
+        vec![Box::new(PermissionTool)],
+        ReactAgentConfig::default(),
+        AgentApprovalMode::Auto,
+    )
+    .await;
+    service.open().await.expect("open service");
+    let mut events = service.events();
+
+    service
+        .execute(user_message(
+            "check".to_string(),
+            "user-1".to_string(),
+            None,
+        ))
+        .expect("execute turn");
+
+    assert_eq!(next_approval(&mut events).await.id, "call-4");
+    assert!(service
+        .respond_to_hitl("call-4".to_string(), true, ApprovalSource::Manual)
+        .await
+        .expect("approve"));
+    wait_for_turn(&mut events).await;
+    let entries = service.messages().await.expect("service messages");
+    assert_eq!(
+        approval_sources(&entries)[6..],
+        [ApprovalSource::Unspecified, ApprovalSource::Manual]
+    );
+    close_service(&service, runtime).await;
+}
+
+#[tokio::test]
+async fn auto_mode_asks_a_person_when_the_classifier_cannot_decide() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let database = directory.path().join("react.db");
+    let model = ScriptedModel::new([
+        ModelResponse::Completion(tool_completion("call-1", "permission")),
+        ModelResponse::Error(LlmError::Request("classifier unavailable".to_string())),
+        ModelResponse::Completion(completion("done")),
+    ]);
+    let (service, runtime) = spawn_service_with_mode(
+        &database,
+        directory.path(),
+        true,
+        model,
+        vec![Box::new(PermissionTool)],
+        ReactAgentConfig::default(),
+        AgentApprovalMode::Auto,
+    )
+    .await;
+    service.open().await.expect("open service");
+    let mut events = service.events();
+
+    service
+        .execute(user_message(
+            "check".to_string(),
+            "user-1".to_string(),
+            None,
+        ))
+        .expect("execute turn");
+
+    assert_eq!(next_approval(&mut events).await.id, "call-1");
+    assert!(service
+        .respond_to_hitl("call-1".to_string(), false, ApprovalSource::Manual)
+        .await
+        .expect("deny"));
+    wait_for_turn(&mut events).await;
     close_service(&service, runtime).await;
 }

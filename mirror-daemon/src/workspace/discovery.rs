@@ -23,6 +23,12 @@ pub async fn discover_workspaces(
             .as_ref()
             .is_some_and(|current| current.id == checkout.id);
         if (!include_unmanaged && !current && !checkout.managed)
+            || (checkout.managed
+                && Path::new(&checkout.directory)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|id| store.get(id))
+                    .is_some_and(|record| record.workspace.is_worktree))
             || store.ignores(&checkout.directory)
             || store
                 .records()

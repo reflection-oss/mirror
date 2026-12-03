@@ -14,7 +14,7 @@ import urllib.parse
 
 from rich import text
 
-from mirror import config, project
+from mirror import config, project, workspace
 from mirror.cli import (
   actions,
   extension,
@@ -41,23 +41,37 @@ def _description(directory: pathlib.Path) -> str:
 class _Approval:
   directory: pathlib.Path
   revision: str
+  legacy_revision: str
 
 
 def _approval(
-  directory: pathlib.Path, overrides: config.JsonObject
+  directory: pathlib.Path, overrides: config.JsonObject, key: str
 ) -> _Approval:
   """Bind consent to the source, its files, and its configured access."""
-  digest = hashlib.sha256(str(directory.resolve()).encode() + b'\0')
-  digest.update(
-    json.dumps(
-      {
-        key: value
-        for key, value in overrides.items()
-        if key not in {'enabled', 'consent_revision'}
-      },
-      sort_keys=True,
-    ).encode()
+  root = (
+    project.repository_root(directory)
+    if pathlib.Path(key).is_absolute()
+    else None
   )
+  if root is not None and (
+    repository := workspace.verified_repository_key(root)
+  ):
+    key = 'repository:' + json.dumps([
+      repository,
+      str(directory.relative_to(root)),
+    ])
+  digest = hashlib.sha256(key.encode() + b'\0')
+  legacy = hashlib.sha256(str(directory.resolve()).encode() + b'\0')
+  settings = json.dumps(
+    {
+      key: value
+      for key, value in overrides.items()
+      if key not in {'enabled', 'consent_revision'}
+    },
+    sort_keys=True,
+  ).encode()
+  digest.update(settings)
+  legacy.update(settings)
   for root, directories, files in directory.walk():
     directories[:] = sorted(
       name
@@ -69,10 +83,21 @@ def _approval(
       if not path.is_file():
         raise ValueError(f'Extension contains a non-file: {path}')
       digest.update(str(path.relative_to(directory)).encode() + b'\0')
-      digest.update(str(path.resolve()).encode() + b'\0')
+      resolved = path.resolve()
+      # External symlink targets remain location-bound; internal copies do not.
+      target = (
+        resolved.relative_to(directory)
+        if resolved.is_relative_to(directory)
+        else resolved
+      )
+      digest.update(str(target).encode() + b'\0')
+      legacy.update(str(path.relative_to(directory)).encode() + b'\0')
+      legacy.update(str(resolved).encode() + b'\0')
       with path.open('rb') as source:
-        digest.update(hashlib.file_digest(source, 'sha256').digest())
-  return _Approval(directory, digest.hexdigest())
+        content = hashlib.file_digest(source, 'sha256').digest()
+      digest.update(content)
+      legacy.update(content)
+  return _Approval(directory, 'v2:' + digest.hexdigest(), legacy.hexdigest())
 
 
 def _approval_prompt(
@@ -256,7 +281,7 @@ class UserExtensions:
     return directory.parent in (self._bundled, self._packaged)
 
   def _required_approval(
-    self, directory: pathlib.Path, overrides: config.JsonObject
+    self, directory: pathlib.Path, overrides: config.JsonObject, key: str
   ) -> _Approval | None:
     if (
       self._trusted(directory)
@@ -268,11 +293,14 @@ class UserExtensions:
     # Explicit, unversioned config entries retain their existing source-wide trust.
     if overrides.get('enabled') is True and 'consent_revision' not in overrides:
       return None
-    approval = _approval(directory, overrides)
+    approval = _approval(directory, overrides, key)
+    if overrides.get('consent_revision') == approval.legacy_revision:
+      self._config.migrate_extension_approval(
+        key, approval.legacy_revision, approval.revision
+      )
     return (
       None
-      if overrides.get('enabled') is True
-      and overrides.get('consent_revision') == approval.revision
+      if approval.revision in config.extension_approvals(self._config.read())
       else approval
     )
 
@@ -340,7 +368,7 @@ class UserExtensions:
       for key, directory in self._directories().items():
         try:
           overrides = config.extension_overrides(entries, key)
-          approval = self._required_approval(directory, overrides)
+          approval = self._required_approval(directory, overrides, key)
         except (OSError, ValueError) as error:
           logging.getLogger(__name__).warning(
             'Ignoring config for extension %s: %s', key, error
@@ -394,7 +422,7 @@ class UserExtensions:
             )
             approval = None
           else:
-            approval = self._required_approval(directory, overrides)
+            approval = self._required_approval(directory, overrides, key)
           if approval is None:
             self._resolve_approval(key)
           else:
@@ -514,7 +542,7 @@ class UserExtensions:
       )
       return (
         overrides.get('enabled') is True
-        and self._required_approval(directory, overrides) is not None
+        and self._required_approval(directory, overrides, key) is not None
       )
     except (OSError, ValueError):
       return False
@@ -686,7 +714,7 @@ class UserExtensions:
     overrides = config.extension_overrides(
       self._config.read().get('extensions'), url
     )
-    if approval := self._required_approval(directory, overrides):
+    if approval := self._required_approval(directory, overrides, url):
       self._queue_approval(url, approval)
     context.dispatch(
       actions.ShowText(
@@ -736,7 +764,9 @@ class UserExtensions:
             await self.registry.unload(directory.name)
             raise extension.ExtensionLoadError(status.error)
       self._config.set_extension(
-        key, True, consent_revision=_approval(directory, overrides).revision
+        key,
+        True,
+        consent_revision=_approval(directory, overrides, key).revision,
       )
       self._resolve_approval(key)
       message = 'updated and reloaded'
@@ -745,7 +775,7 @@ class UserExtensions:
         await self.registry.unload(loaded)
       self._resolve_approval(key)
       message = 'updated; disabled'
-      if approval := self._required_approval(directory, overrides):
+      if approval := self._required_approval(directory, overrides, key):
         self._queue_approval(key, approval)
         message = 'downloaded; approval required to enable'
         resolved = dataclasses.replace(resolved, enabled=False)
@@ -866,7 +896,7 @@ class UserExtensions:
       overrides = config.extension_overrides(
         self._config.read().get('extensions'), request.key
       )
-      current = self._required_approval(directory, overrides)
+      current = self._required_approval(directory, overrides, request.key)
       if current is None:
         return
       if current != approval:
@@ -917,7 +947,7 @@ class UserExtensions:
       extension_sources.validate_local(directory)
       self._sources.errors.pop(key, None)
     revision = (
-      _approval(directory, overrides).revision
+      _approval(directory, overrides, key).revision
       if enabled and not self._trusted(directory)
       else None
     )
@@ -1012,7 +1042,7 @@ class UserExtensions:
           extension_sources.validate_local(directory)
           self._sources.errors.pop(key, None)
         revision = (
-          _approval(directory, overrides).revision
+          _approval(directory, overrides, key).revision
           if not self._trusted(directory)
           else None
         )

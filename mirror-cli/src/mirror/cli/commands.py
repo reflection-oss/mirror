@@ -30,6 +30,7 @@ class CommandContext:
   remote: bool = False
   session_id: str = ''
   speed: str = 'normal'
+  inference_endpoint: str = ''
   daemon_models: tuple[models.ModelOption, ...] | None = None
   model_selection: models.ModelOption = models.ModelOption('', '')
   has_session: bool = True
@@ -78,6 +79,7 @@ class CommandId(enum.Enum):
   PERMISSIONS = 'permissions'
   EXTENSIONS = 'extensions'
   COMPACT = 'compact'
+  GOAL = 'goal'
   EXTENSIONS_ADD = 'extensions-add'
   EXTENSIONS_UPDATE = 'extensions-update'
   EXTENSIONS_REMOVE = 'extensions-remove'
@@ -488,6 +490,14 @@ COMMANDS: tuple[CommandDef, ...] = (
     id=CommandId.VIEW,
     shortcut_action=actions.CycleViewMode(),
     arguments=OptionalArguments('[mode]'),
+    available_when_busy=True,
+  ),
+  CommandDef(
+    'goal',
+    'Set or inspect an experimental conversation goal',
+    lambda _, args: actions.GoalCommand(args),
+    id=CommandId.GOAL,
+    arguments=OptionalArguments('[objective | pause | resume | clear]'),
     available_when_busy=True,
   ),
   CommandDef(

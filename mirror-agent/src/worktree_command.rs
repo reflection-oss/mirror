@@ -19,6 +19,7 @@ pub async fn run_worktree_command(
     common: &Path,
     mut command: Command,
     exclusive: bool,
+    timeout: Duration,
 ) -> io::Result<Output> {
     let file = acquire(common, exclusive).await?;
     // Worktree commands take no input; stdin keeps the lock alive even if the parent exits.
@@ -36,7 +37,7 @@ pub async fn run_worktree_command(
         let group = child.id().map(|id| Pid::from_raw(id as i32));
         let result = tokio::select! {
             _ = cancelled => Err(io::Error::new(io::ErrorKind::Interrupted, "worktree command cancelled")),
-            result = tokio::time::timeout(Duration::from_secs(120), output(&mut child)) => {
+            result = tokio::time::timeout(timeout, output(&mut child)) => {
                 result.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "worktree command timed out")))
             }
         };
@@ -165,7 +166,9 @@ mod tests {
         let listener = UnixListener::bind(directory.path().join("ready")).expect("socket");
         let common = directory.path().to_owned();
         let command = probe(&common, false);
-        let task = tokio::spawn(async move { run_worktree_command(&common, command, false).await });
+        let task = tokio::spawn(async move {
+            run_worktree_command(&common, command, false, Duration::from_secs(120)).await
+        });
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
             .expect("child admission")
@@ -196,7 +199,9 @@ mod tests {
         let listener = UnixListener::bind(directory.path().join("ready")).expect("socket");
         let common = directory.path().to_owned();
         let command = probe(&common, true);
-        let task = tokio::spawn(async move { run_worktree_command(&common, command, true).await });
+        let task = tokio::spawn(async move {
+            run_worktree_command(&common, command, true, Duration::from_secs(120)).await
+        });
         let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
             .await
             .expect("child admission")
@@ -214,10 +219,12 @@ mod tests {
         command
             .args(["--exact", "worktree_command::tests::lock_probe"])
             .env_remove("MIRROR_LOCK_TEST_DIRECTORY");
-        assert!(run_worktree_command(directory.path(), command, true)
-            .await
-            .expect("lock is released after reaping")
-            .status
-            .success());
+        assert!(
+            run_worktree_command(directory.path(), command, true, Duration::from_secs(120))
+                .await
+                .expect("lock is released after reaping")
+                .status
+                .success()
+        );
     }
 }

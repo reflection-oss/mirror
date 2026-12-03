@@ -1,7 +1,7 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,7 +9,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsConnector;
 
@@ -45,11 +45,46 @@ const LOCAL_VARIABLES: [&str; 4] = [
     "JAVA_TOOL_OPTIONS",
 ];
 const LOOPBACK: &str = "127.0.0.1,localhost";
-const MAX_CONNECTIONS: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REFUSAL_BODY_BYTES: usize = 1024;
+const REFUSAL_HEADER: &str = "mirror-egress-refusal";
+
+#[derive(Clone, Copy, Debug)]
+struct ConnectionLimits {
+    open: usize,
+    waiting: usize,
+    wait: Duration,
+}
+
+const CONNECTION_LIMITS: ConnectionLimits = ConnectionLimits {
+    open: 64,
+    waiting: 256,
+    wait: Duration::from_secs(30),
+};
+
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    HttpsOnly,
+    NoIdentity,
+    ConnectionLimit(usize),
+    Unreachable,
+    Gateway {
+        status: u16,
+        code: String,
+        body: Vec<u8>,
+    },
+}
 
 impl EgressConnector {
     pub async fn start(config: EgressProxyConfig, java_truststore: &Path) -> io::Result<Self> {
+        Self::start_with_limits(config, java_truststore, CONNECTION_LIMITS).await
+    }
+
+    async fn start_with_limits(
+        config: EgressProxyConfig,
+        java_truststore: &Path,
+        limits: ConnectionLimits,
+    ) -> io::Result<Self> {
         let proxy_port = u16::try_from(config.port).map_err(|_| invalid_config())?;
         let local_port = u16::try_from(config.local_proxy_port).map_err(|_| invalid_config())?;
         if !valid_host(&config.host)
@@ -82,16 +117,30 @@ impl EgressConnector {
         let (identity, latest) = watch::channel(None);
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
+            let tunnels = Arc::new(Semaphore::new(limits.open));
+            let waiting = Arc::new(Semaphore::new(limits.waiting));
             loop {
                 tokio::select! {
-                    connection = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                        let Ok((client, _)) = connection else { break };
-                        let token = latest.borrow().clone();
+                    connection = listener.accept() => {
+                        let Ok((mut client, _)) = connection else { break };
+                        let Ok(place) = waiting.clone().try_acquire_owned() else {
+                            refuse_at_once(client, &Refusal::ConnectionLimit(limits.open));
+                            continue;
+                        };
+                        let tunnels = tunnels.clone();
+                        let latest = latest.clone();
                         let tls = tls.clone();
                         let name = name.clone();
                         let host = config.host.clone();
                         connections.spawn(async move {
-                            let _ = relay(client, token, tls, name, &host, proxy_port).await;
+                            let Some((target, _tunnel)) =
+                                admit(&mut client, place, tunnels, limits).await
+                            else {
+                                return;
+                            };
+                            let token = latest.borrow().clone();
+                            let _ =
+                                relay(client, &target, token, tls, name, &host, proxy_port).await;
                         });
                     }
                     _ = connections.join_next(), if !connections.is_empty() => {}
@@ -129,25 +178,26 @@ impl EgressConnector {
         self.task.abort();
     }
 
-    pub fn configure_command(&self, command: &mut Command) {
+    pub fn environment(&self) -> impl Iterator<Item = (&'static str, String)> {
         let proxy = format!("http://{}", self.address);
-        for key in PROXY_VARIABLES {
-            command.env(key, &proxy);
-        }
         let host = self.address.ip();
         let port = self.address.port();
-        command
-            .env("GRPC_PROXY_EXP", self.address.to_string())
-            .env("NO_PROXY", LOOPBACK)
-            .env("no_proxy", LOOPBACK)
-            .env(
-                "JAVA_TOOL_OPTIONS",
-                format!(
-                    "-Dhttp.proxyHost={host} -Dhttp.proxyPort={port} -Dhttps.proxyHost={host} \
+        PROXY_VARIABLES
+            .into_iter()
+            .map(move |key| (key, proxy.clone()))
+            .chain([
+                ("GRPC_PROXY_EXP", self.address.to_string()),
+                ("NO_PROXY", LOOPBACK.to_owned()),
+                ("no_proxy", LOOPBACK.to_owned()),
+                (
+                    "JAVA_TOOL_OPTIONS",
+                    format!(
+                        "-Dhttp.proxyHost={host} -Dhttp.proxyPort={port} -Dhttps.proxyHost={host} \
                      -Dhttps.proxyPort={port} -Djavax.net.ssl.trustStore={}",
-                    self.java_truststore.display()
+                        self.java_truststore.display()
+                    ),
                 ),
-            );
+            ])
     }
 }
 
@@ -161,8 +211,32 @@ impl Drop for EgressConnector {
     }
 }
 
+async fn admit(
+    client: &mut TcpStream,
+    place: OwnedSemaphorePermit,
+    tunnels: Arc<Semaphore>,
+    limits: ConnectionLimits,
+) -> Option<(String, OwnedSemaphorePermit)> {
+    let header = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_header(client)).await;
+    let Some(target) = header
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|header| connect_target(&header).map(str::to_owned))
+    else {
+        refuse(client, &Refusal::HttpsOnly).await;
+        return None;
+    };
+    let Ok(Ok(tunnel)) = tokio::time::timeout(limits.wait, tunnels.acquire_owned()).await else {
+        refuse(client, &Refusal::ConnectionLimit(limits.open)).await;
+        return None;
+    };
+    drop(place);
+    Some((target, tunnel))
+}
+
 async fn relay(
     mut client: TcpStream,
+    target: &str,
     token: Option<Arc<ExecutionToken>>,
     tls: TlsConnector,
     name: ServerName<'static>,
@@ -170,42 +244,167 @@ async fn relay(
     proxy_port: u16,
 ) -> io::Result<()> {
     let handshake = async {
-        let header = read_header(&mut client).await?;
-        let target = connect_target(&header).ok_or_else(invalid_request)?;
-        let token = token.ok_or_else(invalid_request)?;
-        let socket = TcpStream::connect((proxy_host, proxy_port)).await?;
-        let mut upstream = tls.connect(name, socket).await?;
-        remaining(token.expires_at).ok_or_else(invalid_request)?;
+        let token = token
+            .filter(|token| remaining(token.expires_at).is_some())
+            .ok_or(Refusal::NoIdentity)?;
+        let socket = TcpStream::connect((proxy_host, proxy_port))
+            .await
+            .map_err(|_| Refusal::Unreachable)?;
+        let mut upstream = tls
+            .connect(name, socket)
+            .await
+            .map_err(|_| Refusal::Unreachable)?;
+        remaining(token.expires_at).ok_or(Refusal::NoIdentity)?;
         let request = format!(
             "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Bearer {}\r\n\r\n",
             token.value,
         );
-        upstream.write_all(request.as_bytes()).await?;
-        let response = read_header(&mut upstream).await?;
+        upstream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|_| Refusal::Unreachable)?;
+        let response = read_header(&mut upstream)
+            .await
+            .map_err(|_| Refusal::Unreachable)?;
         if !response.starts_with(b"HTTP/1.1 200 ") && !response.starts_with(b"HTTP/1.0 200 ") {
+            return Err(gateway_refusal(&response, &mut upstream).await);
+        }
+        Ok(upstream)
+    };
+    let mut upstream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+        Ok(Ok(upstream)) => upstream,
+        Ok(Err(refusal)) => {
+            refuse(&mut client, &refusal).await;
             return Err(invalid_request());
         }
-        client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        Ok::<_, io::Error>(upstream)
+        Err(_) => {
+            refuse(&mut client, &Refusal::Unreachable).await;
+            return Err(invalid_request());
+        }
     };
-    let Ok(Ok(mut upstream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
-        let _ = tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            client.write_all(
-                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            ),
-        )
-        .await;
-        return Err(invalid_request());
-    };
+    client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await?;
     let _ = tokio::time::timeout(
         Duration::from_hours(6),
         tokio::io::copy_bidirectional(&mut client, &mut upstream),
     )
     .await;
     Ok(())
+}
+
+fn refuse_at_once(client: TcpStream, refusal: &Refusal) {
+    if let Ok(mut client) = client.into_std() {
+        let mut request = [0; MAX_HEADER_BYTES];
+        let _ = io::Read::read(&mut client, &mut request);
+        let _ = io::Write::write(&mut client, &refusal.response());
+    }
+}
+
+async fn refuse(client: &mut TcpStream, refusal: &Refusal) {
+    let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, client.write_all(&refusal.response())).await;
+}
+
+async fn gateway_refusal(response: &[u8], upstream: &mut (impl AsyncRead + Unpin)) -> Refusal {
+    let text = String::from_utf8_lossy(response);
+    let mut lines = text.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.split(' ').nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .filter(|code| (400..600).contains(code))
+        .unwrap_or(502);
+    let mut code = None;
+    let mut length = 0;
+    for (key, value) in lines.filter_map(|line| line.split_once(':')) {
+        let value = value.trim();
+        if key.eq_ignore_ascii_case(REFUSAL_HEADER) && refusal_code(value) {
+            code = Some(value.to_owned());
+        } else if key.eq_ignore_ascii_case("content-length") {
+            length = value.parse::<usize>().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0; length.min(MAX_REFUSAL_BODY_BYTES)];
+    if upstream.read_exact(&mut body).await.is_err() {
+        body.clear();
+    }
+    body.retain(|byte| byte.is_ascii_graphic() || matches!(byte, b' ' | b'\n'));
+    Refusal::Gateway {
+        status,
+        code: code.unwrap_or_else(|| "gateway_refused".to_owned()),
+        body,
+    }
+}
+
+fn refusal_code(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+impl Refusal {
+    fn status(&self) -> u16 {
+        match self {
+            Self::HttpsOnly | Self::NoIdentity => 403,
+            Self::ConnectionLimit(_) => 503,
+            Self::Unreachable => 502,
+            Self::Gateway { status, .. } => *status,
+        }
+    }
+
+    fn code(&self) -> &str {
+        match self {
+            Self::HttpsOnly => "https_only",
+            Self::NoIdentity => "identity_invalid",
+            Self::ConnectionLimit(_) => "connection_limit",
+            Self::Unreachable => "egress_unreachable",
+            Self::Gateway { code, .. } => code,
+        }
+    }
+
+    fn body(&self) -> Vec<u8> {
+        let reason = match self {
+            Self::HttpsOnly => {
+                "this sandbox reaches the network only through an HTTPS CONNECT to port 443"
+                    .to_owned()
+            }
+            Self::NoIdentity => {
+                "the network is reachable only while a tool command runs, and no running \
+                 command holds a live egress identity"
+                    .to_owned()
+            }
+            Self::ConnectionLimit(open) => format!(
+                "{open} connections are already open in this sandbox; close some or lower the \
+                 client's parallelism, then retry"
+            ),
+            Self::Unreachable => "the Mirror egress gateway did not answer; retry".to_owned(),
+            Self::Gateway { body, .. } if !body.is_empty() => return body.clone(),
+            Self::Gateway { status, .. } => {
+                format!("the Mirror egress gateway refused the connection with status {status}")
+            }
+        };
+        format!("sandbox egress denied ({}): {reason}\n", self.code()).into_bytes()
+    }
+
+    fn response(&self) -> Vec<u8> {
+        let body = self.body();
+        let code = self.code();
+        let retry = if matches!(self, Self::ConnectionLimit(_)) {
+            "Retry-After: 1\r\n"
+        } else {
+            ""
+        };
+        let mut response = format!(
+            "HTTP/1.1 {} Mirror egress: {code}\r\nContent-Type: text/plain\r\n\
+             Content-Length: {}\r\n{REFUSAL_HEADER}: {code}\r\n{retry}Connection: close\r\n\r\n",
+            self.status(),
+            body.len(),
+        )
+        .into_bytes();
+        response.extend_from_slice(&body);
+        response
+    }
 }
 
 async fn read_header(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {

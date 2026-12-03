@@ -6,7 +6,32 @@ import pathlib
 
 import pytest
 
-from mirror.cli import inference_choices, models
+from mirror.cli import inference_choices, models, selection
+
+
+def test_codex_choices_includes_new_models_and_filters_hidden_entries() -> None:
+  assert inference_choices.codex_choices({
+    'models': [
+      {
+        'slug': 'gpt-6.2-astra',
+        'display_name': 'GPT-6.2 Astra',
+        'visibility': 'list',
+      },
+      {'slug': 'future-model', 'visibility': 'list'},
+      {'slug': 'hidden-model', 'visibility': 'hide'},
+      {'slug': '', 'visibility': 'list'},
+      None,
+    ],
+  }) == (
+    selection.Choice('gpt-6.2-astra', 'GPT-6.2 Astra', 'gpt-6.2-astra'),
+    selection.Choice('future-model', 'future-model', 'future-model'),
+  )
+
+
+@pytest.mark.parametrize('payload', [None, {}, {'models': 'invalid'}])
+def test_codex_choices_rejects_invalid_catalog(payload: object) -> None:
+  with pytest.raises(ValueError, match='Invalid ChatGPT model catalog'):
+    inference_choices.codex_choices(payload)
 
 
 @pytest.mark.parametrize(

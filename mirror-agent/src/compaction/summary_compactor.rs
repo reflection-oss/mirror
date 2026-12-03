@@ -147,6 +147,7 @@ impl SummaryCompactor {
                 material.to_summarize
             );
             CompletionRequest {
+                metadata: None,
                 messages: vec![
                     chat_record::Message::System(SystemMessage {
                         content: self.summary_system_prompt.clone(),

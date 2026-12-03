@@ -34,6 +34,52 @@ def resolve_cwd(cwd: str | pathlib.Path) -> str:
   return str(pathlib.Path(cwd).resolve())
 
 
+def verified_repository_key(root: pathlib.Path) -> str | None:
+  """Identify a checkout only if the shared repository registers its path."""
+  repository = git_workspace_key(str(root))
+  if repository is None:
+    return None
+  if (root / '.jj').is_dir():
+    primary = pathlib.Path(repository).parent.parent
+    command = (
+      'jj',
+      '--repository',
+      str(primary),
+      '--at-operation=@',
+      '--color=never',
+      'workspace',
+      'list',
+      '--template',
+      'root ++ "\\n"',
+    )
+    separator, prefix = '\n', ''
+  else:
+    command = (
+      _GIT,
+      '--git-dir',
+      repository,
+      'worktree',
+      'list',
+      '--porcelain',
+      '-z',
+    )
+    separator, prefix = '\0', 'worktree '
+  try:
+    result = subprocess.run(
+      command, capture_output=True, text=True, check=False, timeout=5
+    )
+  except (OSError, subprocess.TimeoutExpired):
+    return None
+  if result.returncode != 0:
+    return None
+  registered = (
+    entry.removeprefix(prefix)
+    for entry in result.stdout.split(separator)
+    if entry.startswith(prefix)
+  )
+  return repository if str(root.resolve()) in registered else None
+
+
 @functools.lru_cache(maxsize=256)
 def git_workspace_key(cwd: str) -> str | None:
   """Stable identity shared by a repository's isolated checkouts."""

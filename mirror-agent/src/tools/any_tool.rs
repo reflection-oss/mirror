@@ -1,5 +1,3 @@
-//! Argument-type-erased tool execution.
-
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
@@ -14,19 +12,19 @@ use crate::ExecutionContext;
 use super::Tool;
 use super::ToolError;
 
-/// The object-safe interface shared by every typed tool.
 pub trait AnyTool: Send + Sync {
-    /// The model-facing tool name.
     fn name(&self) -> &str;
 
-    /// Whether calls require human approval.
     fn needs_approval(&self) -> bool;
+
+    fn call_needs_approval(&self, _arguments: &str) -> bool {
+        self.needs_approval()
+    }
 
     fn always_asks(&self) -> bool {
         false
     }
 
-    /// The model-facing function definition.
     fn definition(&self) -> ToolDefinition;
 
     /// Inventory metadata; nested discovery is opt-in so local listings never wait on connections.
@@ -47,17 +45,14 @@ pub trait AnyTool: Send + Sync {
         })
     }
 
-    /// Whether this tool and its descendants support remote execution.
     fn supports_remote(&self) -> bool {
         false
     }
 
-    /// Whether calls may run at the same time as other concurrency-safe calls.
     fn is_concurrency_safe(&self) -> bool {
         false
     }
 
-    /// Parse and execute remotely without a local fallback.
     fn execute_remote<'a>(
         &'a self,
         _arguments: &'a str,
@@ -72,7 +67,6 @@ pub trait AnyTool: Send + Sync {
         })
     }
 
-    /// Parse and execute one model-generated JSON argument object.
     fn execute<'a>(
         &'a self,
         arguments: &'a str,
@@ -80,7 +74,6 @@ pub trait AnyTool: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>>;
 }
 
-/// Reject ambiguous tool names before constructing an executor.
 pub fn validate_tools<'a>(
     tools: impl IntoIterator<Item = &'a dyn AnyTool>,
 ) -> Result<(), ToolError> {
@@ -103,6 +96,13 @@ impl<T: Tool> AnyTool for T {
 
     fn needs_approval(&self) -> bool {
         Tool::needs_approval(self)
+    }
+
+    fn call_needs_approval(&self, arguments: &str) -> bool {
+        parse_arguments(arguments, Tool::name(self), &Tool::parameters(self)).map_or_else(
+            |_| Tool::needs_approval(self),
+            |args| Tool::call_needs_approval(self, &args),
+        )
     }
 
     fn always_asks(&self) -> bool {

@@ -17,6 +17,7 @@ class SignInResult(enum.Enum):
 
   CONNECTED = enum.auto()
   CHOOSE_MODEL = enum.auto()
+  REMOTE = enum.auto()
   CANCELLED = enum.auto()
 
 

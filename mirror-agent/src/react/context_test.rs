@@ -15,7 +15,14 @@ use crate::ExecutionContext;
 
 fn execution_context() -> ExecutionContext {
     let (_manager, tasks, _task_events, _task_runner) = TaskManager::new();
-    ExecutionContext::new(AgentApprovalMode::Auto, None, tasks, None, None, Vec::new())
+    ExecutionContext::new(
+        AgentApprovalMode::Bypass,
+        None,
+        tasks,
+        None,
+        None,
+        Vec::new(),
+    )
 }
 
 /// Follows input and tool replies with a note saying what it saw.
@@ -137,6 +144,127 @@ async fn hooks_follow_committed_input_and_tool_replies_in_the_same_push() {
         Some(&"after 1 replies")
     );
     assert_eq!(context.entries().len(), 6);
+}
+
+#[tokio::test]
+async fn goal_followup_cannot_steer_a_replacement_goal() {
+    use crate::goal::{snapshot, Goal, Goals, Status};
+
+    let (manager, tasks, _events, _runner) = TaskManager::new();
+    tokio::spawn(manager.run());
+    let execution = ExecutionContext::new(AgentApprovalMode::Auto, None, tasks, None, None, vec![]);
+    let (context, _) = ReactContext::new(
+        "session",
+        vec![],
+        Box::new(InMemoryStore::default()),
+        execution.clone(),
+    );
+    let hooks = Goals::new("session");
+    let mut context = context.with_hooks(vec![Box::new(hooks)]);
+    let goal = Goal {
+        session_id: "session".into(),
+        objective: "First".into(),
+        status: Status::Active,
+        reason: String::new(),
+        turns: 1,
+    };
+    context
+        .push(AgentEvent::Entries(vec![snapshot(Some(&goal))]))
+        .await
+        .expect("first goal");
+    context.on_turn_end(&[]).await.expect("commit end hook");
+    let mut pending = context.take_raised();
+    assert_matches!(pending.as_slice(), [prompt] if prompt.turn_id.is_none() && !prompt.to_llm_messages().is_empty());
+    let replacement = Goal {
+        objective: "Second".into(),
+        ..goal
+    };
+    context
+        .push(AgentEvent::Entries(vec![snapshot(Some(&replacement))]))
+        .await
+        .expect("replace goal");
+    crate::goal::discard_superseded(&mut pending, &context);
+    assert!(pending.is_empty());
+}
+
+#[tokio::test]
+async fn goal_continuation_commits_its_count_with_its_prompt() {
+    use crate::goal::{self, Goal, Goals, Status};
+
+    let (manager, tasks, _events, _runner) = TaskManager::new();
+    tokio::spawn(manager.run());
+    let execution = ExecutionContext::new(AgentApprovalMode::Auto, None, tasks, None, None, vec![]);
+    let hooks = Goals::new("session");
+    let turn = TurnEnd {
+        execution: &execution,
+        tools: &[],
+    };
+    let mut entry = goal::snapshot(Some(&Goal {
+        session_id: "session".into(),
+        objective: "Check fixture".into(),
+        status: Status::Active,
+        reason: String::new(),
+        turns: 1,
+    }));
+    entry.id = "active-snapshot".into();
+    let mut history = vec![entry];
+    let continuation = hooks.on_turn_end(&history, turn).await;
+    assert_matches!(continuation.as_slice(), [state, prompt] if state.to_llm_messages().is_empty() && !prompt.to_llm_messages().is_empty());
+    history.extend(continuation);
+    assert_eq!(
+        goal::restore(&history, "session")
+            .expect("persisted goal")
+            .turns,
+        2
+    );
+}
+
+#[tokio::test]
+async fn remote_goal_report_hydrates_from_the_session_trace() {
+    use crate::goal::{self, Goal, Goals, Report, Status, Verdict};
+    use crate::tools::{RemoteToolExecutor, Tool, ToolExecutor};
+
+    let mut execution = execution_context();
+    execution.set_session_id_if_unset("session");
+    let goals = Goals::new("session");
+    let trace = [goal::snapshot(Some(&Goal {
+        session_id: "session".into(),
+        objective: "Check fixture".into(),
+        status: Status::Active,
+        reason: String::new(),
+        turns: 1,
+    }))];
+    goals.hydrate(&trace);
+    let report = Report {
+        status: Verdict::Complete,
+        reason: "Fixture passed".into(),
+    };
+    let mut other = execution_context().with_tool_call_id("report".into());
+    other.set_session_id_if_unset("other");
+    assert!(goals.run(report.clone(), &other).await.is_err());
+    let remote = RemoteToolExecutor::new(
+        vec![Arc::new(goals.clone())],
+        "http://127.0.0.1:0".parse().expect("URL"),
+    )
+    .expect("remote executor");
+    let call = mirror_protocol::ToolCall {
+        id: "report".into(),
+        r#type: "function".into(),
+        function: Some(mirror_protocol::FunctionCall {
+            name: goal::TOOL.into(),
+            arguments: serde_json::to_string(&report).expect("arguments"),
+        }),
+        ..Default::default()
+    };
+    let results = remote
+        .execute(uuid::Uuid::new_v4(), &[call], &[true], &execution)
+        .await
+        .expect("execute");
+    assert_matches!(results.as_slice(), [result] if result.success && result.content == "Goal Complete: Fixture passed");
+    assert!(goals
+        .run(report, &execution.with_tool_call_id("duplicate".into()))
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -278,14 +406,7 @@ async fn input_retries_before_the_window_fail_at_persistence() {
         .expect("checkpoint");
     let (mut context, _) =
         ReactContext::new("session", window, Box::new(store), execution_context());
-    context.input().push(history[0].clone()).expect("retry");
-    context
-        .input()
-        .push(AgentMessage::default())
-        .expect("attached context");
-    let pending = context.flush_pending();
-    assert_eq!(pending.len(), 2);
-    assert!(!context.has_pending());
+    let pending = vec![history[0].clone(), AgentMessage::default()];
     assert_matches!(
         context.push(AgentEvent::Entries(pending)).await,
         Err(ReactContextError::Store(
@@ -438,6 +559,49 @@ async fn stripping_before_the_active_window_drops_older_entries_and_keeps_the_he
     );
 }
 
+#[tokio::test]
+async fn gives_back_the_inputs_it_took_unless_it_committed_them() {
+    let (mut context, _) = ReactContext::new(
+        "session",
+        Vec::new(),
+        Box::new(InMemoryStore::default()),
+        execution_context(),
+    );
+    let (requests, _requested) = mpsc::unbounded_channel();
+    let (granted, grants) = mpsc::unbounded_channel();
+    context.set_inputs(requests, grants);
+    let input = |id: &str| AgentMessage {
+        id: id.to_string(),
+        ..user(id)
+    };
+
+    granted.send(Ok(vec![input("committed")])).expect("grant");
+    let mut committed = context.take_inputs(Admit::Steering).await.expect("take");
+    committed.push(window("compacted"));
+    context
+        .push(AgentEvent::Entries(committed))
+        .await
+        .expect("commit");
+    // Compaction drops the committed input from memory, not from the conversation.
+    context.strip_before_active_window().expect("window");
+    assert_eq!(context.take_uncommitted(), []);
+
+    granted
+        .send(Ok(vec![input("dropped before commit")]))
+        .expect("grant");
+    context.take_inputs(Admit::Steering).await.expect("take");
+    granted
+        .send(Ok(vec![input("dropped before receipt")]))
+        .expect("grant");
+    assert_eq!(
+        context.take_uncommitted(),
+        [
+            input("dropped before commit"),
+            input("dropped before receipt")
+        ]
+    );
+}
+
 fn window(system_prompt: &str) -> AgentMessage {
     AgentMessage {
         payload: Some(mirror_protocol::agent_message::Payload::ContextWindow(
@@ -464,4 +628,50 @@ async fn stripping_without_a_window_is_an_invalid_history() {
         Err(ReactContextError::InvalidHistory(_))
     );
     assert_eq!(context.entries().len(), 1);
+}
+
+#[tokio::test]
+async fn compaction_keeps_only_the_current_turns_input_links() {
+    let (mut context, _events) = ReactContext::new(
+        "session",
+        Vec::new(),
+        Box::new(InMemoryStore::default()),
+        execution_context(),
+    );
+    let admitted = |id: &str, origin: &str| AgentMessage {
+        turn_id: Some(id.to_string()),
+        metadata: Some(mirror_protocol::MetadataRecord {
+            input_trace_parents: vec![origin.to_string()],
+            ..Default::default()
+        }),
+        ..user("input")
+    };
+    context
+        .push(AgentEvent::Entries(vec![
+            admitted("previous", "previous-input"),
+            admitted("active", "first"),
+            admitted("active", "second"),
+        ]))
+        .await
+        .expect("append inputs");
+    context
+        .push(AgentEvent::Entries(vec![AgentMessage {
+            payload: Some(agent_message::Payload::ContextWindow(
+                mirror_protocol::ContextWindowRecord {
+                    compaction: Some(Default::default()),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        }]))
+        .await
+        .expect("append compacted context");
+    context
+        .strip_before_active_window()
+        .expect("keep checkpoint");
+    assert_eq!(context.entries().len(), 1);
+    assert_eq!(
+        crate::turn_trace::active_turn_origins(context.entries()),
+        ["first", "second"]
+    );
 }

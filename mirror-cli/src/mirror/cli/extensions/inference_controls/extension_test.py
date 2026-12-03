@@ -81,6 +81,31 @@ async def test_reflection_picker_loads_all_account_models(
   )
 
 
+@pytest.mark.asyncio
+async def test_server_picker_uses_worker_endpoint_without_keys() -> None:
+  endpoint = 'https://mirror.example/v1'
+  context = commands.CommandContext(
+    'beam', 'high', '', False, '/', inference_endpoint=endpoint
+  )
+  with mock.patch.object(
+    inference_controls.distribution,
+    'remote_endpoint',
+    return_value='mirror.example',
+  ):
+    action = inference_controls.model_command(context, 'mirror-server')
+  assert isinstance(action, actions.OpenSelector)
+  assert action.selector.load is not None
+  fetch = mock.AsyncMock(
+    return_value={'data': [{'id': 'neon', 'name': 'Neon'}]}
+  )
+  with mock.patch.object(inference_choices, '_fetch_json', fetch):
+    assert await action.selector.load() == (selection.Choice('neon', 'Neon'),)
+  fetch.assert_awaited_once_with(f'{endpoint}/models')
+  assert action.selector.on_select('neon') == actions.ModelResolved(
+    models.ModelOption('neon', 'neon', api='mirror-server')
+  )
+
+
 def test_reflection_without_a_key_routes_to_sign_in(
   monkeypatch: pytest.MonkeyPatch,
   tmp_path: pathlib.Path,

@@ -59,6 +59,13 @@ impl SessionProjection {
         self.has_user_message = history.has_user_message;
     }
 
+    pub fn resume_turn(&mut self) {
+        self.turn.get_or_insert_with(|| RuntimeDelta {
+            payload: Some(runtime_delta::Payload::TurnStarted(())),
+            ..RuntimeDelta::default()
+        });
+    }
+
     /// Apply one worker event, returning whether it needs live delivery.
     pub fn apply(&mut self, message: &SessionMessage) -> Result<bool, Status> {
         match &message.payload {
@@ -319,6 +326,7 @@ pub fn history_page(
         if let Some(agent_message::Payload::ContextWindow(window)) = &mut entry.payload {
             window.system_prompt = String::new();
             window.metadata = None;
+            window.refreshed_context = None;
         }
         let size = entry.encoded_len();
         if !messages.is_empty() && bytes + size > 4 * 1024 * 1024 {
@@ -346,7 +354,7 @@ pub fn history_page(
     Ok(GetConversationMessagesResponse {
         messages,
         next_before_sequence,
-        runtime: None,
+        ..Default::default()
     })
 }
 
@@ -605,7 +613,7 @@ mod tests {
             window: 100,
             ..ContextUsage::default()
         }));
-        let compaction = event(runtime_delta::Payload::CompactionStarted(()));
+        let compaction = event(runtime_delta::Payload::CompactionStarted(Default::default()));
         let task = event(runtime_delta::Payload::TaskUpdate(TaskUpdate {
             id: "tool".into(),
             tool_name: "bash".into(),
@@ -636,5 +644,34 @@ mod tests {
             .apply(&event(runtime_delta::Payload::TurnCompleted(())))
             .expect("turn finished");
         assert_eq!(&projection.replay("session")[1..], &[context]);
+    }
+
+    #[test]
+    fn a_turn_already_running_at_subscription_replays_until_it_ends() {
+        let mut projection = SessionProjection::default();
+        projection.resume_turn();
+        assert_eq!(
+            &projection.replay("session")[1..],
+            &[event(runtime_delta::Payload::TurnStarted(()))]
+        );
+        projection
+            .apply(&event(runtime_delta::Payload::TurnCompleted(())))
+            .expect("turn finished");
+        assert_eq!(&projection.replay("session")[1..], &[]);
+    }
+
+    #[test]
+    fn a_turn_observed_live_is_not_replaced_by_the_one_assumed_at_subscription() {
+        let mut projection = SessionProjection::default();
+        let turn = SessionMessage {
+            payload: Some(session_message::Payload::RuntimeDelta(RuntimeDelta {
+                turn_id: Some("turn".into()),
+                payload: Some(runtime_delta::Payload::TurnStarted(())),
+            })),
+            ..SessionMessage::default()
+        };
+        projection.apply(&turn).expect("turn");
+        projection.resume_turn();
+        assert_eq!(&projection.replay("session")[1..], &[turn]);
     }
 }

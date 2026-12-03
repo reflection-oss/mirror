@@ -36,6 +36,31 @@ _OFFERED = (
 )
 
 
+@pytest.mark.asyncio
+async def test_protocol_output_delivers_full_frame_over_a_nonblocking_socket() -> (
+  None
+):
+  sender, receiver = socket.socketpair()
+  with sender, receiver:
+    sender.setblocking(False)
+    receiver.setblocking(False)
+    sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    frame = json.dumps({'result': 'answer' * 65536}).encode() + b'\n'
+
+    async def send() -> None:
+      await acp._write_line(sender.fileno(), frame)  # pyright: ignore[reportPrivateUsage]
+      sender.shutdown(socket.SHUT_WR)
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+      tasks.create_task(send())
+      received = bytearray()
+      while chunk := await asyncio.get_running_loop().sock_recv(
+        receiver, 65536
+      ):
+        received.extend(chunk)
+      assert received == frame
+
+
 def _delta(**fields: object) -> agent_pb2.SessionMessage:
   """A runtime delta carrying one streamed field."""
   return agent_pb2.SessionMessage(
@@ -344,13 +369,10 @@ class _Lines:
   def __init__(self) -> None:
     self.messages: asyncio.Queue[dict[str, object]] = asyncio.Queue()
 
-  def write(self, data: bytes) -> None:
+  async def write(self, data: bytes) -> None:
     for line in data.decode('utf-8').splitlines():
       if line.strip():
         self.messages.put_nowait(json.loads(line))
-
-  def flush(self) -> None:
-    return None
 
 
 class _Client:
@@ -524,7 +546,7 @@ async def _start(
   )
   reader = asyncio.StreamReader()
   output = _Lines()
-  task = asyncio.create_task(server.serve(reader, output))
+  task = asyncio.create_task(server.serve(reader, output.write))
   client = _Client(reader, output, server)
   client.transports = transports
   client.model_fetches = fetches
@@ -1654,12 +1676,14 @@ async def test_offered_models_list_models_json_before_catalogs(
     )
     offered = await acp.offered_models()
   default = models.default_model('openai-responses')
-  catalog = inference_choices.GEMINI_CHOICES[0]
   assert offered == (
     models.ModelOption(models.GEMINI_MODEL, 'Argon', api='gemini'),
     models.ModelOption(default, default, default, api='openai-responses'),
-    models.ModelOption(
-      catalog.value, catalog.label, catalog.detail, api='gemini'
+    *(
+      models.ModelOption(
+        choice.value, choice.label, choice.detail, api='gemini'
+      )
+      for choice in inference_choices.GEMINI_CHOICES
     ),
   )
 
@@ -1741,7 +1765,7 @@ async def _start_hosted(
   )
   reader = asyncio.StreamReader()
   output = _Lines()
-  task = asyncio.create_task(server.serve(reader, output))
+  task = asyncio.create_task(server.serve(reader, output.write))
   client = _Client(reader, output, server)
   client.transports = transports
   response, _ = await client.wait_response(
@@ -2013,6 +2037,32 @@ async def test_a_turn_run_for_another_client_does_not_end_the_next_prompt(
   assert response['result'] == {'stopReason': 'end_turn'}
   assert _chunk_texts(preceding) == ['Whole answer']
   await _finish(client, task)
+
+
+@pytest.mark.asyncio
+async def test_resume_releases_failed_session_resources_before_reattaching(
+  fake_agent: tuple[_FakeAgent, int],
+  tmp_path: pathlib.Path,
+) -> None:
+  _, port = fake_agent
+  client, task, _ = await _start_hosted(port)
+  params: dict[str, object] = {'sessionId': 'kept-1', 'cwd': str(tmp_path)}
+  try:
+    first, _ = await client.wait_response(
+      client.request('session/resume', params)
+    )
+    assert 'result' in first
+    session = client.server._sessions['kept-1']  # pyright: ignore[reportPrivateUsage]
+    closed = asyncio.Event()
+    session.resources.callback(closed.set)
+    client.inject_worker_events('kept-1', [None])
+    second, _ = await client.wait_response(
+      client.request('session/resume', params)
+    )
+    assert 'result' in second
+    assert client.transports[0].closed and closed.is_set()
+  finally:
+    await _finish(client, task)
 
 
 @pytest.mark.asyncio

@@ -66,16 +66,8 @@ impl ForkPoint {
         i64::try_from(head).ok()?.checked_add(1).map(Self)
     }
 
-    /// Include a committed assistant response that has no outstanding tool calls.
-    pub fn after_response(entry: &AgentMessage) -> Option<Self> {
-        let Some(chat_record::Message::Assistant(assistant)) = entry.chat_message() else {
-            return None;
-        };
-        if !assistant.tool_calls.is_empty()
-            || assistant.content.as_ref().is_none_or(String::is_empty)
-        {
-            return None;
-        }
+    /// Branch immediately after this recorded entry, independent of its payload.
+    pub fn after_entry(entry: &AgentMessage) -> Option<Self> {
         Self::after(entry.sequence?)
     }
 
@@ -158,7 +150,7 @@ impl<Id: Eq> Lineage<Id> {
 pub enum StoreError {
     #[error("entry {entry_id:?} is not a user-message rewind boundary")]
     InvalidForkTarget { entry_id: String },
-    #[error("entry {entry_id:?} is not a completed assistant-response boundary")]
+    #[error("entry {entry_id:?} has no valid inclusive fork boundary")]
     InvalidResponseForkTarget { entry_id: String },
     /// The writer no longer has execution authority for this conversation.
     #[error("session execution lease is no longer held")]

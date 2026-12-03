@@ -245,6 +245,7 @@ class _Repl:
     self._extensions_loaded = extensions_loaded
     self._workspace_controller = workspace_controller
     self._secret_input: _buffer.Buffer | None = None
+    self._remote_requested_at_setup = False
     self._model_switch_generation = 0
     self._reasoning_choices = 0
     self._onboarding_model: (
@@ -785,6 +786,31 @@ class _Repl:
           self._client.set_web_provider(provider)
       case _effects.SendInferenceConfiguration():
         self._send_inference_config()
+      case _effects.GoalCommand(arguments):
+        if self._fullscreen and self._viewport.reading:
+          self._viewport.follow()
+        if self._client is None or self._state.lifecycle.quitting:
+          return self.dispatch(
+            _actions.ShowText(
+              'Worker not connected; /goal was not sent.', style='ui.warning'
+            )
+          )
+        if not arguments.strip():
+          return self.dispatch(
+            _actions.ShowText(
+              self._transcript.goal_status(self._state.session.conversation_id)
+            )
+          )
+        request = self._new_request()
+        request.message.id = request.message_id
+        record = request.message.extension
+        record.extension = 'mirror.goal.input'
+        if arguments.strip() in ('pause', 'resume', 'clear'):
+          record.kind = arguments.strip()
+        else:
+          record.kind = 'set'
+          record.data.fields['objective'].string_value = arguments.strip()
+        self._send_request(request)
       case _effects.CompactConversation():
         if self._client is None or self._state.lifecycle.quitting:
           raise RuntimeError('Agent worker is not running.')
@@ -827,14 +853,16 @@ class _Repl:
       case _effects.RunFrontendCommand(name, arguments):
         if self._frontend is not None:
           return self._frontend.start(name, arguments, dispatch=self.dispatch)
+      case _effects.ResolveSlashSubmission():
+        return self._resolve_slash_submission(effect)
       case _effects.RunSlashCommand(text):
         return self._app.create_background_task(self._run_slash(text))
       case _effects.RunShellCommand(command):
         return self._app.create_background_task(
           self._run_shell_command(command)
         )
-      case _effects.SendQueuedInstruction(instruction):
-        self._send_instruction(instruction)
+      case _effects.SendQueuedInstruction(instruction, follow_up=follow_up):
+        self._send_instruction(instruction, follow_up=follow_up)
       case _effects.RunTurn(instruction, rewind_to):
         message_id = None
         if rewind_to is None:
@@ -916,8 +944,8 @@ class _Repl:
         return self._app.create_background_task(self._forget_reflection_key())
       case _effects.SwitchModel(option):
         return self._app.create_background_task(self._switch_model(option))
-      case _effects.SwitchRemoteModel(model_id, api):
-        self._switch_remote_model(model_id, api)
+      case _effects.SwitchRemoteModel(model_id, api, base_url):
+        self._switch_remote_model(model_id, api, base_url)
       case _effects.SaveLastModel():
         if self._daemon_host:
           return None
@@ -1389,11 +1417,11 @@ class _Repl:
       _actions.QuotesRecalled(table), _actions.SubmitInstruction(text)
     )
 
-  def escalate(self) -> None:
-    """Escalate this remote session as its owner and report it here."""
+  def act_for_me(self) -> None:
+    """Let this remote session act on its owner's behalf and report it here."""
     if self._remote_endpoint is not None:
       self._app.create_background_task(
-        self._escalate_remote_session(self._remote_endpoint)
+        self._grant_on_behalf(self._remote_endpoint)
       )
 
   @property
@@ -1596,6 +1624,9 @@ class _Repl:
       conversation_id=self._state.session.conversation_id,
       busy=self._state.activity.busy,
       cwd=self._session_directory(),
+      inference_endpoint=str(
+        self._worker_configuration.values.get('inference_endpoint') or ''
+      ),
       daemon_models=self._workspace_controller.daemon_models()
       if self._daemon_host
       else None,
@@ -1637,9 +1668,9 @@ class _Repl:
     choices = await asyncio.to_thread(self._session_infos, scope)
     self.dispatch(_actions.ResumeChoicesLoaded(scope, tuple(choices)))
 
-  async def _escalate_remote_session(self, endpoint: str) -> None:
+  async def _grant_on_behalf(self, endpoint: str) -> None:
     try:
-      await _remote_rpc_client.escalate_remote_session(
+      await _remote_rpc_client.grant_on_behalf(
         endpoint,
         self._state.session.conversation_id,
         secure=self._remote_secure,
@@ -1647,18 +1678,21 @@ class _Repl:
     except grpc.aio.AioRpcError as error:
       self.dispatch(
         _actions.ShowText(
-          f'Session not escalated: {error.details() or error.code().name}',
+          'Could not act on your behalf: '
+          f'{error.details() or error.code().name}',
           style='ui.error',
         )
       )
       return
-    self.dispatch(_actions.ShowText(_remote_rpc_client.ESCALATION_NOTICE))
+    self.dispatch(
+      _actions.ShowText(_remote_rpc_client.ON_BEHALF_GRANTED_NOTICE)
+    )
 
   async def _prepare_remote(self, request: _effects.CreateRemoteAgent) -> None:
     if (
       await self._extension_host.prepare_remote(
         _actions.CreateRemote(
-          request.title, request.workspace, request.escalated
+          request.title, request.workspace, request.act_for_me
         )
       )
       and self._workspace_effects is not None
@@ -1776,12 +1810,15 @@ class _Repl:
       if self._state.lifecycle.failure is not None:
         await self._retry_worker()
 
-  def _switch_remote_model(self, model_id: str, api: str) -> None:
+  def _switch_remote_model(
+    self, model_id: str, api: str, base_url: str
+  ) -> None:
     """Commit a server model selection, which needs no local credentials."""
     current = self._worker_configuration.values.get('remote_model_api')
     self._worker_configuration = self._worker_configuration.updated({
       'model': model_id,
       'remote_model_api': api or current,
+      'remote_model_base_url': base_url or None,
     })
     self.dispatch(_actions.ModelSwitchFinished(model_id))
 
@@ -2320,8 +2357,23 @@ class _Repl:
         )
       ),
     )
+
+    def goal_label() -> str:
+      return self._transcript.goal_header(self._state.session.conversation_id)
+
+    goal_header = _containers.ConditionalContainer(
+      _containers.Window(
+        _controls.FormattedTextControl(
+          lambda: [('class:ui.accent bold', f'  {goal_label()}')],
+          show_cursor=False,
+        ),
+        height=1,
+        wrap_lines=False,
+      ),
+      filter=_filters.Condition(lambda: bool(goal_label())),
+    )
     root = _containers.HSplit(
-      [notices_window, streaming_window, self._bottom_pane],
+      [goal_header, notices_window, streaming_window, self._bottom_pane],
       align=_containers.VerticalAlign.TOP,
     )
     if self._fullscreen:
@@ -2360,6 +2412,7 @@ class _Repl:
       )
 
       root = _component_layout.Rows([
+        goal_header,
         pinned_header,
         self._viewport.window(
           lambda: [
@@ -2432,6 +2485,7 @@ class _Repl:
     )
 
     row_renderer.install(app)
+    app.program_status = lambda: _terminal_mod.program_status(self._state)
     app.refresh_key = self._refresh_key
     app.background_error_handler = self.show_error
     app.native_event_handler = self._native_event
@@ -2597,6 +2651,59 @@ class _Repl:
       self._state.tool_group,
       background_shortcut,
     )
+
+  def _resolve_slash_submission(
+    self, effect: _effects.ResolveSlashSubmission
+  ) -> tuple[asyncio.Task[None], ...] | asyncio.Task[None]:
+    """Give registered commands priority over pasted code and directory names."""
+    if self._state.composer is not effect.composer:
+      return ()
+    text = effect.composer.text
+    parts = text.split(maxsplit=1)
+    path = parts[0]
+    slash_command = _commands.looks_like_slash_command(text)
+    if (
+      slash_command
+      and effect.request.selected_command is None
+      and _commands.command_named(path[1:], self.get_available_commands())
+      is None
+    ):
+      if path.startswith('/*'):
+        slash_command = False
+      elif len(parts) == 2 and path != '/':
+        if self._daemon_host:
+          return self._app.create_background_task(
+            self._resolve_ssh_directory(effect, path)
+          )
+        slash_command = not os.path.isdir(path)
+    return self.dispatch(
+      dataclasses.replace(effect.request, slash_command=slash_command)
+    )
+
+  async def _resolve_ssh_directory(
+    self, effect: _effects.ResolveSlashSubmission, path: str
+  ) -> None:
+    """Keep the SSH lookup off the UI thread and leave newer drafts alone."""
+    action: _actions.SubmitRequested | _actions.CommandFailed
+    try:
+      directory = await asyncio.to_thread(
+        self._metadata.resolve_directory, path
+      )
+      action = dataclasses.replace(
+        effect.request, slash_command=not directory.exists
+      )
+    except grpc.RpcError as error:
+      if (
+        isinstance(error, grpc.Call)
+        and error.code() == grpc.StatusCode.INVALID_ARGUMENT
+      ):
+        action = dataclasses.replace(effect.request, slash_command=True)
+      else:
+        action = _actions.CommandFailed(
+          f'Could not check {path} on {self._daemon_host}: {error}'
+        )
+    if self._state.composer is effect.composer:
+      await asyncio.gather(*self.dispatch(action))
 
   async def _run_slash(self, text: str) -> None:
     """Parse slash text and dispatch its semantic action."""
@@ -2902,7 +3009,7 @@ class _Repl:
       self._on_replay_done(response.replay_done)
       return
     if payload != 'runtime_delta':
-      raise ValueError('session message has no payload')
+      return  # Inspection replies such as tool inventory have no transcript UI.
     delta = response.runtime_delta
     kind = delta.WhichOneof('payload')
     if kind == 'stream_usage':
@@ -2997,10 +3104,13 @@ class _Repl:
       self.dispatch(_actions.TaskChanged(task_id, task, foreground))
       return
     if kind == 'turn_error':
-      self.dispatch(_actions.CompactionFinished())
+      self.dispatch(
+        _actions.TurnEnding('failed'), _actions.CompactionFinished()
+      )
       self._stream_pane.clear_pending()
       self._record_decoration(_rendering.error_text(delta.turn_error.message))
     elif kind == 'turn_interrupted':
+      self.dispatch(_actions.TurnEnding('interrupted'))
       if self._stream_pane.preview is not None:
         self._abort_stream()
       self._stream_pane.clear_pending()
@@ -3073,7 +3183,11 @@ class _Repl:
       self._terminal.emit_buffer.clear()
 
   async def _exit_with_error(
-    self, message: str, *, disconnected: bool = False
+    self,
+    message: str,
+    *,
+    disconnected: bool = False,
+    suggest_daemon_restart: bool = False,
   ) -> None:
     """Record a worker failure and report it when its worktree is active."""
     self._worker_ready.clear()
@@ -3082,7 +3196,13 @@ class _Repl:
         ' Unconfirmed messages restored to the composer; '
         'check conversation history before sending again.'
       )
-    self.dispatch(_actions.WorkerFailed(message, disconnected=disconnected))
+    self.dispatch(
+      _actions.WorkerFailed(
+        message,
+        disconnected=disconnected,
+        suggest_daemon_restart=suggest_daemon_restart,
+      )
+    )
     for child in self._children.values():
       child._abort_stream()
       child._inspection_status = 'disconnected'
@@ -3179,6 +3299,32 @@ class _Repl:
     self.dispatch(_actions.HistoryRendered(width))
     return ansi
 
+  def prompt_daemon_restart(self, reason: str) -> None:
+    """Offer an explicit daemon restart when the UI can confirm it."""
+    if (
+      self._state.supervised
+      and not self._exit_on_worker_failure
+      and not self._state.selector.active
+    ):
+      self.dispatch(_actions.RestartDaemon(reason=reason))
+
+  async def _handle_worker_start_error(
+    self, error: Exception, *, disconnected: bool = False
+  ) -> None:
+    outdated = isinstance(error, _local_rpc_client.OutdatedDaemonError)
+    message = (
+      str(error)
+      if outdated
+      else f'could not start agent worker: {type(error).__name__}: {error}'
+    )
+    await self._exit_with_error(
+      message,
+      disconnected=disconnected,
+      suggest_daemon_restart=outdated,
+    )
+    if outdated:
+      self.prompt_daemon_restart(str(error))
+
   async def _retry_worker(self) -> None:
     """Retry a failed worker, replaying only when no history was loaded."""
     try:
@@ -3203,8 +3349,8 @@ class _Repl:
     except _rpc_client.AttachmentLost as error:
       await self._worker_disconnected(str(error))
     except Exception as error:  # noqa: BLE001 - remain retryable in the UI.
-      await self._exit_with_error(
-        f'could not start agent worker: {type(error).__name__}: {error}',
+      await self._handle_worker_start_error(
+        error,
         disconnected=self._state.lifecycle.disconnect_reason is not None,
       )
     else:
@@ -3291,9 +3437,7 @@ class _Repl:
         await self._start_worker(replay=False)
       except Exception as error:  # noqa: BLE001 - keep other worktrees usable.
         self.dispatch(_actions.RestoreDraft(instruction))
-        await self._exit_with_error(
-          f'could not start agent worker: {type(error).__name__}: {error}'
-        )
+        await self._handle_worker_start_error(error)
         return
       if message_id is not None:
         return  # Startup drained the tracked inputs, using their original IDs.
@@ -3322,10 +3466,15 @@ class _Repl:
     )
 
   def _send_instruction(
-    self, instruction: str, *, message_id: str | None = None
+    self,
+    instruction: str,
+    *,
+    message_id: str | None = None,
+    follow_up: bool = False,
   ) -> None:
     """Append an instruction to the selected conversation."""
     request = self._new_request()
+    request.message.follow_up = follow_up
     if message_id is not None:
       request.message_id = message_id
     request.message.id = request.message_id
@@ -3506,6 +3655,9 @@ class _Repl:
       'remote_model_api': inference.api
       if self._remote_endpoint is not None
       else None,
+      'remote_model_base_url': inference.base_url or None
+      if self._remote_endpoint is not None
+      else None,
       'model_base_url': inference.base_url or None,
       'base_url': None,
       'approval_mode': mode,
@@ -3559,6 +3711,7 @@ class _Repl:
       on_settings_error=self.show_error,
       on_closed=self._worker_closed,
       on_reconnect=self._worker_reconnecting,
+      on_startup_retry=self._worker_startup_retry,
       on_disconnect=self._worker_disconnected,
       resynchronize=True,
       on_reattaching=self._show_reattaching,
@@ -3601,9 +3754,9 @@ class _Repl:
           _actions.SessionCreated(self._state.session.conversation_id)
         )
       if self._remote_endpoint is not None and bool(
-        launch_configuration.values.get('escalate_session', False)
+        launch_configuration.values.get('act_for_me', False)
       ):
-        await self._escalate_remote_session(self._remote_endpoint)
+        await self._grant_on_behalf(self._remote_endpoint)
       if self._remote_endpoint is not None:
         self.dispatch(_actions.SetStatus('connecting to remote agent…'))
       await client.start(
@@ -3651,6 +3804,9 @@ class _Repl:
       and await self._extension_host.foreground()
     ):
       await self._user_extensions.on_foreground(self._extension_context)
+
+  def _worker_startup_retry(self, reason: str) -> None:
+    self.dispatch(_actions.SetStatus(f'{reason}; retrying connection…'))
 
   def _worker_reconnecting(
     self, reason: str | None, *, synchronizing: bool = False
@@ -3837,11 +3993,16 @@ class _Repl:
           else self._state.session.replaying
         )
         self.dispatch(_actions.WorkerRecoveryFinished(replaying))
+        outdated = isinstance(error, _local_rpc_client.OutdatedDaemonError)
         self._record_decoration(
           _rendering.error_text(
-            f'could not start agent worker: {type(error).__name__}: {error}'
+            str(error)
+            if outdated
+            else f'could not start agent worker: {type(error).__name__}: {error}'
           )
         )
+        if outdated:
+          self.prompt_daemon_restart(str(error))
         return False
     finally:
       self.restarting = False
@@ -3849,8 +4010,10 @@ class _Repl:
 
   async def ensure_api_key(self) -> bool:
     """Authenticate a new worker; an existing daemon worker owns its credentials."""
-    if self._daemon_host or self._worker_configuration.values.get(
-      'attach_running'
+    if (
+      self._remote_endpoint is not None
+      or self._daemon_host
+      or self._worker_configuration.values.get('attach_running')
     ):
       return True
     option = self.model_selection
@@ -3919,6 +4082,8 @@ class _Repl:
       if api == 'llama_cpp':
         return await self._resolve_local_selection(option)
       effort = self.reasoning_effort
+      if not initial and api != self.model_selection.api:
+        effort = _models.inherited_reasoning_effort(api, effort)
       if self.model_selection.api == 'llama_cpp':
         # The on/off thinking controls exist only on llama.cpp.
         effort = _models.inherited_reasoning_effort(
@@ -3947,6 +4112,9 @@ class _Repl:
         )
         return None
       result = await self._prompt_api_key(exit_on_cancel=initial, api=api)
+      if result is _reflection.SignInResult.REMOTE:
+        self._remote_requested_at_setup = True
+        return self.model_selection, self.reasoning_effort
       if result is _reflection.SignInResult.CONNECTED:
         return option, effort
       if result is _reflection.SignInResult.CANCELLED:
@@ -3973,7 +4141,11 @@ class _Repl:
     try:
       self.dispatch(
         _actions.OpenSelector(
-          _inference_controls.model_selector(self.model, runtime)
+          _inference_controls.model_selector(
+            self.model,
+            runtime,
+            inference_endpoint=self._command_context().inference_endpoint,
+          )
         )
       )
       return await self._onboarding_model
@@ -3990,9 +4162,20 @@ class _Repl:
     buffer = self._secret_input = _buffer.Buffer(multiline=False)
     bindings = _key_binding.KeyBindings()
 
+    offer_remote = (
+      exit_on_cancel
+      and self._client is None
+      and self._extension_context.remote_endpoint is not None
+    )
+
     @bindings.add('enter')
     def accept(_: object) -> None:
       nonlocal result
+      if offer_remote and buffer.text == '/remote':
+        result = _reflection.SignInResult.REMOTE
+        buffer.reset()
+        ready.set()
+        return
       try:
         if api == 'anthropic-messages':
           _api_keys.save_key(_api_keys.anthropic_key_path(), buffer.text)
@@ -4037,6 +4220,7 @@ class _Repl:
         _api_keys.ANTHROPIC_KEY_URL
         if api == 'anthropic-messages'
         else _reflection.KEY_URL,
+        offer_remote=offer_remote,
       )
       self._terminal.pin_header(welcome)
       await self._repaint(replacing=True)
@@ -4063,11 +4247,23 @@ class _Repl:
     except _rpc_client.AttachmentLost as error:
       await self._worker_disconnected(str(error))
     except Exception as error:  # noqa: BLE001 - report startup in the TUI.
-      await self._exit_with_error(
-        f'could not start agent worker: {type(error).__name__}: {error}'
-      )
+      await self._handle_worker_start_error(error)
     else:
       self.dispatch(_actions.WorkerLoadingFinished())
+      if self._state.lifecycle.active and self._remote_requested_at_setup:
+        self._remote_requested_at_setup = False
+        if (
+          self._state.selector.active
+          or _commands.command_named('remote', self.get_available_commands())
+          is None
+        ):
+          self.dispatch(
+            _actions.ShowText(
+              'Local sign-in skipped. Enable remotes in /extensions, then run /remote.'
+            )
+          )
+        else:
+          await self._run_slash('/remote')
 
   def _clear_visible_screen(self) -> None:
     """Erase the visible screen, leaving a later paint to draw history."""
@@ -4410,6 +4606,17 @@ async def _activate_pending(
     refresh_interval=0.1,
     before_render=replaced,
   )
+
+  def pending_status() -> _terminal_mod.ProgramStatus:
+    if workspace.error is not None:
+      return _terminal_mod.ProgramStatus.ERROR
+    if options := choices():
+      if options[0].value in {'install-sandbox', 'download-sandbox'}:
+        return _terminal_mod.ProgramStatus.PERMISSION
+      return _terminal_mod.ProgramStatus.QUESTION
+    return _terminal_mod.ProgramStatus.WORKING
+
+  app.program_status = pending_status
   app.ttimeoutlen = 0.05
   # Only standalone views own terminal modes; the supervisor already owns them.
   with contextlib.nullcontext() if screen is not None else app.input.raw_mode():
@@ -4658,9 +4865,9 @@ async def handle_workspace_effect(
       )
     case _effects.LoadRemoteSessions():
       controller.load_remote_sessions()
-    case _effects.CreateRemoteAgent(title, workspace, escalated):
+    case _effects.CreateRemoteAgent(title, workspace, act_for_me):
       index = await controller.create_remote(
-        title, workspace, escalated=escalated
+        title, workspace, act_for_me=act_for_me
       )
       if index is not None and controller.can_select(index):
         agent.handoff(f'select:{index}')
@@ -5086,17 +5293,19 @@ async def _run_tui(
       return agent
 
     daemon_warnings: list[str] = []
+    daemon_transport: _local_rpc_client.Transport | None = None
     metadata_client: _daemon_client.Client
     if metadata is not None:
       metadata_client = metadata
     else:
-      metadata_client = await _local_rpc_client.Transport(
+      daemon_transport = _local_rpc_client.Transport(
         worker_command,
         worker_config,
         workspace=pathlib.Path.cwd(),
         log_dir=pathlib.Path.home() / '.mirror' / 'logs',
         on_warning=daemon_warnings.append,
-      ).daemon_client()
+      )
+      metadata_client = await daemon_transport.daemon_client()
 
     pending_connection = contextlib.AsyncExitStack()
 
@@ -5173,6 +5382,17 @@ async def _run_tui(
 
     for warning in daemon_warnings:
       workspaces.selected.show_error(warning)
+    if (
+      daemon_transport is not None
+      and daemon_transport.update_available
+      and isinstance(workspaces.selected, _workspaces.AgentWorkspace)
+      and isinstance(workspaces.selected.agent, _Repl)
+    ):
+      workspaces.selected.agent.prompt_daemon_restart(
+        daemon_warnings[-1]
+        if daemon_warnings
+        else 'A newer Mirror daemon is available.'
+      )
 
     async def apply_config(updated: dict[str, object]) -> None:
       nonlocal selected_theme, selected_view_mode

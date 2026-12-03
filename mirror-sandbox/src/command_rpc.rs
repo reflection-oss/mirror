@@ -13,15 +13,15 @@ use tonic::Request;
 
 use crate::{
     run_command_request::Input, run_command_response::Event, run_command_result::Outcome,
-    sandboxd_client::SandboxdClient, CancelRequest, RunCommandRequest, RunCommandResponse,
-    RunCommandResult, RunCommandStart, SandboxTransportError, CANCEL_ANSWER_TIMEOUT,
+    sandboxd_client::SandboxdClient, CancelRequest, CommandStart, RunCommandRequest,
+    RunCommandResponse, RunCommandResult, SandboxTransportError, CANCEL_ANSWER_TIMEOUT,
     COMMAND_CHUNK_BYTES, MAX_MESSAGE_BYTES,
 };
 
 /// Protocol-level I/O; adapters own byte sinks, RPC forwarding, and containment.
 pub struct CommandRpc<'a> {
-    pub start: RunCommandStart,
-    pub input: Pin<Box<dyn Stream<Item = Result<Vec<u8>, SandboxTransportError>> + Send + 'a>>,
+    pub start: CommandStart,
+    pub input: Pin<Box<dyn Stream<Item = Result<Input, SandboxTransportError>> + Send + 'a>>,
     pub output: Pin<Box<dyn Sink<Event, Error = SandboxTransportError> + Send + 'a>>,
     pub cancellation: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
 }
@@ -44,11 +44,14 @@ impl CommandRpc<'_> {
         admission_timeout: Duration,
     ) -> Result<CommandCompletion, SandboxTransportError> {
         let deadline = tokio::time::Instant::now()
-            .checked_add(Duration::from_millis(self.start.timeout_millis))
+            .checked_add(Duration::from_millis(self.start.timeout_millis()))
             .ok_or_else(|| SandboxTransportError::Failed("command timeout is too large".into()))?;
-        let call_id = self.start.call_id.clone();
+        let call_id = self.start.call_id().to_owned();
         let start = RunCommandRequest {
-            input: Some(Input::Start(self.start)),
+            input: Some(match self.start {
+                CommandStart::Pipe(start) => Input::Start(start),
+                CommandStart::Terminal(start) => Input::Terminal(start),
+            }),
         };
         if start.encoded_len() > MAX_MESSAGE_BYTES {
             return Err(SandboxTransportError::Failed(
@@ -86,9 +89,10 @@ impl CommandRpc<'_> {
         };
         let completion = tokio::select! {
             biased;
-            result = running => result,
+            // A lease can close during admission; do not forward queued input after that.
             () = &mut self.cancellation => Err(SandboxTransportError::Failed("command cancelled".into())),
             () = tokio::time::sleep_until(deadline) => Err(SandboxTransportError::Failed("command deadline exceeded".into())),
+            result = running => result,
         };
         match completion {
             Ok(result) => terminal(result, None),
@@ -121,19 +125,21 @@ async fn admit(
 
 async fn feed_input(
     input: mpsc::Sender<RunCommandRequest>,
-    mut chunks: impl Stream<Item = Result<Vec<u8>, SandboxTransportError>> + Unpin,
+    mut chunks: impl Stream<Item = Result<Input, SandboxTransportError>> + Unpin,
 ) -> Result<(), SandboxTransportError> {
-    while let Some(bytes) = chunks.next().await {
-        let bytes = bytes?;
-        if bytes.len() > COMMAND_CHUNK_BYTES {
-            return Err(SandboxTransportError::Failed(
-                "stdin chunk exceeds the limit".into(),
-            ));
+    while let Some(frame) = chunks.next().await {
+        let frame = frame?;
+        match &frame {
+            Input::Stdin(bytes) if bytes.len() <= COMMAND_CHUNK_BYTES => {}
+            Input::Resize(size) if size.valid() => {}
+            _ => {
+                return Err(SandboxTransportError::Failed(
+                    "invalid command input frame".into(),
+                ))
+            }
         }
         if input
-            .send(RunCommandRequest {
-                input: Some(Input::Stdin(bytes)),
-            })
+            .send(RunCommandRequest { input: Some(frame) })
             .await
             .is_err()
         {

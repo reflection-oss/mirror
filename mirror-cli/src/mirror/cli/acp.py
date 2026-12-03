@@ -12,15 +12,24 @@ the turn. Stdout carries the protocol; diagnostics go to stderr.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import datetime
+import functools
 import json
 import os
 import pathlib
 import sys
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from typing import Protocol, cast
+from collections.abc import (
+  Awaitable,
+  Callable,
+  Coroutine,
+  Generator,
+  Mapping,
+  Sequence,
+)
+from typing import cast
 
 import grpc
 import httpx2
@@ -31,9 +40,11 @@ from mirror.protocol import (
 
 from mirror.cli import (
   api_keys,
+  headless_extensions,
   inference_choices,
   local_rpc_client,
   models,
+  native_extension_context,
   noninteractive,
   onboarding,
   reflection,
@@ -76,6 +87,7 @@ type TransportFactory = Callable[
   [Mapping[str, object], pathlib.Path, str, rpc_client.MessageHandler],
   Awaitable[tuple[rpc_client.Transport, str]],
 ]
+type TransportWrapper = Callable[[TransportFactory], TransportFactory]
 type ModelSource = Callable[[], Awaitable[Sequence[models.ModelOption]]]
 type SessionPages = Callable[
   [int, int], Awaitable[tuple[Sequence[mirror_pb2.Session], int]]
@@ -91,11 +103,7 @@ class RPCError(Exception):
     self.message = message
 
 
-class Output(Protocol):
-  """Where protocol lines go; `sys.stdout.buffer` in production."""
-
-  def write(self, data: bytes, /) -> object: ...
-  def flush(self) -> object: ...
+type Output = Callable[[bytes], Awaitable[None]]
 
 
 def _local_transport(
@@ -109,6 +117,7 @@ def _local_transport(
     conversation_id: str,
     on_message: rpc_client.MessageHandler,
   ) -> tuple[rpc_client.Transport, str]:
+    native_extension_context.validate_local(config)
     workspace_id = workspaces.get(conversation_id)
     restart = workspace_id is not None
     if workspace_id is None:
@@ -136,6 +145,23 @@ def _local_transport(
     return transport, conversation_id
 
   return factory
+
+
+def _prepared_transport(
+  transport: rpc_client.Transport, conversation_id: str
+) -> TransportFactory:
+  """Bind a prepared transport after its authoritative context has opened."""
+
+  async def prepared(
+    config: Mapping[str, object],
+    workspace: pathlib.Path,
+    requested_id: str,
+    on_message: rpc_client.MessageHandler,
+  ) -> tuple[rpc_client.Transport, str]:
+    del config, workspace, requested_id, on_message  # Already prepared.
+    return transport, conversation_id
+
+  return prepared
 
 
 async def offered_models() -> tuple[models.ModelOption, ...]:
@@ -692,6 +718,8 @@ class _Session:
     model: str,
     effort: str,
     events: asyncio.Queue[agent_pb2.SessionMessage | None],
+    resources: contextlib.AsyncExitStack,
+    extensions: headless_extensions.Host | None,
   ) -> None:
     self.session_id = session_id
     self.client = client
@@ -703,6 +731,11 @@ class _Session:
     self.model = model
     self.effort = effort
     self.events = events
+    self.resources = resources
+    self.extensions = extensions
+    self.worker_lock = asyncio.Lock()
+    self.idle = asyncio.Event()
+    self.idle.set()
     self.turn: _Turn | None = None
     # Set once the worker connection is lost; the session takes no more prompts.
     self.failed = False
@@ -711,6 +744,13 @@ class _Session:
     self.attaching: asyncio.Task[None] | None = None
     # Set while a worker for another provider replaces the current one.
     self.switching = False
+
+  async def close(self) -> None:
+    """Detach the worker before releasing its extension context, even on failure."""
+    try:
+      await self.client.close()
+    finally:
+      await self.resources.aclose()
 
 
 async def _attached(attaching: asyncio.Task[None], turn: _Turn) -> bool:
@@ -838,15 +878,21 @@ class Server:
     model_source: ModelSource = offered_models,
     session_pages: SessionPages | None = None,
     hosted_attach_seconds: float = _HOSTED_ATTACH_SECONDS,
+    extensions: headless_extensions.Factory | None = None,
+    transport_wrapper: TransportWrapper | None = None,
   ) -> None:
+    if session_pages is not None and extensions is not None:
+      raise ValueError('ACP extensions require local execution')
     self._worker_config = worker_config
     self._transport = transport
+    self._transport_wrapper = transport_wrapper
     self._reasoning_effort = reasoning_effort
     self._consent = consent
     self._model_source = model_source
     self._session_pages = session_pages
     self._hosted = session_pages is not None
     self._hosted_attach_seconds = hosted_attach_seconds
+    self._extensions = extensions
     self._offered: asyncio.Future[Sequence[models.ModelOption]] | None = None
     self._sessions: dict[str, _Session] = {}
     self._pending: dict[str, asyncio.Future[JSON]] = {}
@@ -856,7 +902,11 @@ class Server:
     self._requests: set[asyncio.Task[None]] = set()
 
   async def serve(self, reader: asyncio.StreamReader, output: Output) -> None:
-    """Dispatch client messages until the client closes its end."""
+    """Reserve protocol output while trusted extensions run, including teardown."""
+    with contextlib.redirect_stdout(sys.stderr):
+      await self._serve(reader, output)
+
+  async def _serve(self, reader: asyncio.StreamReader, output: Output) -> None:
     self._output = output
     try:
       while True:
@@ -880,13 +930,18 @@ class Server:
           continue
         await self._dispatch(cast(JSON, message))
     finally:
+      for session in self._sessions.values():
+        session.failed = True
+        if session.extensions is not None:
+          await session.extensions.tools.worker_stopped()
       for task in list(self._requests):
         task.cancel()
       await asyncio.gather(*self._requests, return_exceptions=True)
       if self._offered is not None:
         self._offered.cancel()
-      for session in list(self._sessions.values()):
-        await session.client.close()
+      async with contextlib.AsyncExitStack() as cleanup:
+        for session in self._sessions.values():
+          cleanup.push_async_callback(session.close)
       self._sessions.clear()
 
   async def _dispatch(self, message: JSON) -> None:
@@ -965,6 +1020,8 @@ class Server:
         return await self._open_session(params, replay=True)
       if method == 'session/resume':
         return await self._open_session(params, replay=False)
+    if method == '_mirror/export':
+      return await self._export_native_history(params)
     if method == 'session/set_config_option':
       return await self._set_config_option(params)
     if method == 'session/set_model':
@@ -973,6 +1030,56 @@ class Server:
       )
       return {}
     raise RPCError(_METHOD_NOT_FOUND, f'method not supported: {method}')
+
+  async def _export_native_history(self, params: JSON) -> JSON:
+    """Export the quiescent local history, never the truncated ACP display."""
+    if self._hosted:
+      raise RPCError(
+        _INVALID_REQUEST, 'native history export requires local execution'
+      )
+    session = self._session(params)
+    filename = params.get('filename')
+    if (
+      not isinstance(filename, str)
+      or pathlib.Path(filename).name != filename
+      or filename in ('', '.', '..')
+      or '\x00' in filename
+    ):
+      raise RPCError(
+        _INVALID_PARAMS, 'export filename must be one path component'
+      )
+    try:
+      filename.encode('utf-8')
+    except UnicodeEncodeError:
+      raise RPCError(
+        _INVALID_PARAMS, 'export filename must be valid UTF-8'
+      ) from None
+    async with session.worker_lock:
+      if (
+        session.turn is not None
+        or session.switching
+        or not session.idle.is_set()
+      ):
+        raise RPCError(
+          _INVALID_REQUEST, 'native history export requires an idle session'
+        )
+      session.idle.clear()
+      try:
+        result = await session.client.export_native_history(
+          session.workspace / filename
+        )
+      except (OSError, RuntimeError):
+        raise RPCError(
+          _INTERNAL_ERROR, 'native history export failed'
+        ) from None
+      finally:
+        session.idle.set()
+    return {
+      'filename': filename,
+      'records': result.records,
+      'pages': result.pages,
+      'sftValidated': False,
+    }
 
   def _session(self, params: JSON) -> _Session:
     session = self._sessions.get(str(params.get('sessionId', '')))
@@ -1007,6 +1114,8 @@ class Server:
       turn.permission.set_result({
         'result': {'outcome': {'outcome': 'cancelled'}}
       })
+    if session.extensions is not None:
+      await session.extensions.cancel()
     if turn.started:
       session.client.send(
         agent_pb2.ClientMessage(
@@ -1033,7 +1142,7 @@ class Server:
     session = self._sessions.get(session_id)
     if session is not None and session.failed:
       del self._sessions[session_id]
-      await session.client.close()
+      await session.close()
       session = None
     if session is None:
       session = await self._start_session(workspace, session_id)
@@ -1113,19 +1222,37 @@ class Server:
     configuration = rpc_client.WorkerConfiguration(config, cwd=workspace)
     events: asyncio.Queue[agent_pb2.SessionMessage | None] = asyncio.Queue()
     deferred = self._hosted and not existing
-    client, conversation_id = await self._attach(
-      configuration,
-      self._reasoning_effort,
-      workspace,
-      conversation_id,
-      events,
-      restart=existing,
-      started=not deferred,
-    )
+    resources = contextlib.AsyncExitStack()
+    extensions: headless_extensions.Host | None = None
     try:
-      choices = await asyncio.shield(offered)
-    except asyncio.CancelledError:
-      await client.close()
+      async with asyncio.timeout(
+        _LOCAL_ATTACH_SECONDS if self._extensions is not None else None
+      ):
+        client, conversation_id, extensions = await self._attach(
+          configuration,
+          self._reasoning_effort,
+          workspace,
+          conversation_id,
+          events,
+          restart=existing,
+          started=not deferred,
+          resources=resources,
+        )
+      try:
+        choices = await asyncio.shield(offered)
+      except BaseException:
+        await client.close()
+        raise
+    except BaseException as error:
+      await resources.aclose()
+      if (
+        self._extensions is not None
+        and isinstance(error, Exception)
+        and not isinstance(error, RPCError)
+      ):
+        raise RPCError(
+          _INTERNAL_ERROR, 'Required extension initialization failed'
+        ) from error
       raise
     effort = self._reasoning_effort
     if self._hosted:
@@ -1147,7 +1274,11 @@ class Server:
       _value_id(start),
       effort,
       events,
+      resources,
+      extensions,
     )
+    if extensions is not None:
+      extensions.tools.worker_started(lambda: self._refresh_extensions(session))
     self._sessions[conversation_id] = session
     print(
       f'mirror acp: session {conversation_id} in {workspace} ({model})',
@@ -1177,6 +1308,11 @@ class Server:
   def _attach_failure(self, error: Exception) -> str:
     if self._hosted:
       return f'could not open the session on the server ({_failure(error)})'
+    if self._extensions is not None:
+      return (
+        'could not start agent; check required extensions, model authentication '
+        f'and worker configuration ({type(error).__name__})'
+      )
     return (
       'could not start agent; check model authentication and worker '
       f'configuration ({error})'
@@ -1191,8 +1327,10 @@ class Server:
     events: asyncio.Queue[agent_pb2.SessionMessage | None],
     *,
     restart: bool,
+    resources: contextlib.AsyncExitStack,
     started: bool = True,
-  ) -> tuple[rpc_client.Client, str]:
+    extensions: headless_extensions.Host | None = None,
+  ) -> tuple[rpc_client.Client, str, headless_extensions.Host | None]:
     """Start a worker for the conversation that sends its events to `events`.
 
     With `started` false the client is returned before it attaches; it accepts
@@ -1207,10 +1345,19 @@ class Server:
     # A replacement worker's attachment first replays the conversation, which
     # the client already shows; the end of the replay means it is attached.
     replayed = asyncio.Event()
-    if not restart:
+    if not restart and extensions is None and self._extensions is None:
       replayed.set()
 
     def on_message(event: agent_pb2.SessionMessage) -> None:
+      if extensions is not None:
+        try:
+          extensions.handle_message(event)
+        except headless_extensions.CapabilityError:
+          events.put_nowait(None)
+          failed = self._sessions.get(conversation_id)
+          if failed is not None:
+            failed.failed = True
+          raise
       if replayed.is_set():
         events.put_nowait(event)
       elif event.WhichOneof('payload') == 'replay_done':
@@ -1230,31 +1377,64 @@ class Server:
           turn.permission.set_result({})
 
     client: rpc_client.Client | None = None
+    transport: rpc_client.Transport | None = None
     try:
       transport, conversation_id = await self._transport(
         configuration.values, workspace, conversation_id, on_message
       )
+      if extensions is None and self._extensions is not None:
+        extensions = await resources.enter_async_context(
+          self._extensions.open(
+            workspace,
+            conversation_id,
+            str(configuration.values['model']),
+            effort,
+          )
+        )
+      # Binding needs the native context, which needs the daemon's identity.
+      if self._transport_wrapper is not None:
+        transport, conversation_id = await self._transport_wrapper(
+          _prepared_transport(transport, conversation_id)
+        )(configuration.values, workspace, conversation_id, on_message)
+      if extensions is not None:
+        extensions.check()
+        extensions.tools.worker_starting()
       client = rpc_client.Client(
         transport,
         conversation_id,
         on_message=on_message,
         on_error=on_error,
+        host_tools_registry=extensions.tools
+        if extensions is not None
+        else None,
         web_provider=None if self._hosted else configuration.web_provider,
         inference_config=configuration.inference_config(
           str(configuration.values['model']), effort, remote=self._hosted
         ),
       )
+      if extensions is not None:
+        extensions.bind(client, conversation_id)
       if started:
         async with asyncio.timeout(
           self._hosted_attach_seconds if self._hosted else _LOCAL_ATTACH_SECONDS
         ):
           await client.start(replay=False)
           await replayed.wait()
-    except Exception as error:
+        if extensions is not None:
+          if not client.execution_host:
+            raise headless_extensions.CapabilityError(
+              'Required extension execution-host capability is unavailable'
+            )
+          extensions.attached()
+    except BaseException as error:
       if client is not None:
         await client.close()
+      elif transport is not None:
+        await transport.close()
+      if not isinstance(error, Exception):
+        raise
       raise RPCError(_INTERNAL_ERROR, self._attach_failure(error)) from None
-    return client, conversation_id
+    return client, conversation_id, extensions
 
   async def _set_config_option(self, params: JSON) -> JSON:
     session = self._session(params)
@@ -1300,6 +1480,8 @@ class Server:
     session.configuration = configuration
     session.model = model
     session.effort = effort
+    if session.extensions is not None:
+      session.extensions.configured(option.model_id, effort)
 
   async def _select_local(
     self, session: _Session, option: models.ModelOption, effort: str
@@ -1332,35 +1514,49 @@ class Server:
     configuration: rpc_client.WorkerConfiguration,
     effort: str,
   ) -> None:
-    """Replace the worker, which takes provider credentials only at start."""
+    """Serialize provider and extension-catalog worker replacements."""
+    async with session.worker_lock:
+      await self._replace_worker(session, configuration, effort)
+
+  async def _replace_worker(
+    self,
+    session: _Session,
+    configuration: rpc_client.WorkerConfiguration,
+    effort: str,
+  ) -> None:
+    """Replace a worker while holding the session's worker lock."""
     if session.turn is not None:
       raise RPCError(
         _INVALID_REQUEST,
         'finish or cancel the running prompt before switching providers',
       )
     session.switching = True
-    await session.client.close()
     attached = False
     try:
+      await session.client.close()
       try:
-        session.client, _ = await self._attach(
+        session.client, _, _ = await self._attach(
           configuration,
           effort,
           session.workspace,
           session.session_id,
           session.events,
           restart=True,
+          resources=session.resources,
+          extensions=session.extensions,
         )
         attached = True
       except RPCError:
         # Restore the previous worker so the session keeps its settings.
-        session.client, _ = await self._attach(
+        session.client, _, _ = await self._attach(
           session.configuration,
           session.effort,
           session.workspace,
           session.session_id,
           session.events,
           restart=True,
+          resources=session.resources,
+          extensions=session.extensions,
         )
         attached = True
         raise
@@ -1368,6 +1564,21 @@ class Server:
       session.switching = False
       if not attached:
         session.failed = True
+
+  async def _refresh_extensions(self, session: _Session) -> bool:
+    """Let the native catalog refresh only after ACP has settled its prompt."""
+    async with session.worker_lock:
+      await session.idle.wait()
+      if session.failed:
+        return False
+      try:
+        await self._replace_worker(
+          session, session.configuration, session.effort
+        )
+      except RPCError:
+        session.failed = True
+        return False
+      return True
 
   def _accept_prompt(self, params: JSON) -> tuple[_Session, _Turn, str]:
     """Register the turn before its task runs, so a cancel cannot miss it."""
@@ -1384,9 +1595,20 @@ class Server:
       raise RPCError(_INVALID_REQUEST, 'a prompt is already running')
     if session.switching:
       raise RPCError(_INVALID_REQUEST, 'the session is switching providers')
+    if not session.idle.is_set():
+      raise RPCError(
+        _INVALID_REQUEST, 'the session is exporting native history'
+      )
+    if session.extensions is not None:
+      try:
+        session.extensions.check()
+      except headless_extensions.CapabilityError as error:
+        session.failed = True
+        raise RPCError(_INTERNAL_ERROR, str(error)) from error
     if session.deferred:
       session.deferred = False
       session.attaching = self._spawn(self._finish_attaching(session))
+    session.idle.clear()
     session.turn = _Turn()
     return session, session.turn, text
 
@@ -1398,12 +1620,19 @@ class Server:
     except RPCError as error:
       await self._write_error(request_id, error.code, error.message)
       return
+    except headless_extensions.CapabilityError:
+      session.failed = True
+      await self._write_error(
+        request_id, _INTERNAL_ERROR, 'Required extension failed'
+      )
+      return
     except asyncio.CancelledError:
       await self._write_error(request_id, _INTERNAL_ERROR, 'server shut down')
       raise
     finally:
       if session.turn is turn:
         session.turn = None
+        session.idle.set()
     await self._write({'jsonrpc': '2.0', 'id': request_id, 'result': result})
 
   async def _run_turn(self, session: _Session, turn: _Turn, text: str) -> JSON:
@@ -1420,7 +1649,12 @@ class Server:
         session.failure or 'agent connection failed; start a new session',
       )
     _discard_idle_events(session)
-    session.client.enqueue(
+    enqueue = (
+      session.client.enqueue
+      if session.extensions is None
+      else session.extensions.enqueue
+    )
+    enqueue(
       agent_pb2.AgentMessage(
         id=uuid.uuid4().hex,
         chat=agent_pb2.ChatRecord(
@@ -1525,8 +1759,7 @@ class Server:
     assert self._output is not None
     data = json.dumps(message, ensure_ascii=False).encode('utf-8') + b'\n'
     async with self._write_lock:
-      self._output.write(data)
-      self._output.flush()
+      await self._output(data)
 
 
 _DEBUG = bool(os.environ.get('MIRROR_ACP_DEBUG'))
@@ -1572,19 +1805,70 @@ def _consent(workspace: pathlib.Path) -> None:
   )
 
 
+async def _write_line(descriptor: int, data: bytes) -> None:
+  """Finish the protocol frame even when stdout shares a nonblocking socket with stdin."""
+  remaining = memoryview(data)
+  while remaining:
+    try:
+      count = os.write(descriptor, remaining)
+    except BlockingIOError:
+      writable = asyncio.Event()
+      loop = asyncio.get_running_loop()
+      loop.add_writer(descriptor, writable.set)
+      try:
+        await writable.wait()
+      finally:
+        loop.remove_writer(descriptor)
+    else:
+      if not count:
+        raise BrokenPipeError('ACP output closed')
+      remaining = remaining[count:]
+
+
+@contextlib.contextmanager
+def _protocol_stdout() -> Generator[Output]:
+  """Keep a dedicated protocol descriptor; ordinary/child stdout is diagnostic."""
+  sys.stdout.flush()
+  descriptor = sys.stdout.fileno()
+  with os.fdopen(os.dup(descriptor), 'wb', buffering=0) as output:
+    os.dup2(sys.stderr.fileno(), descriptor)
+    try:
+      yield functools.partial(_write_line, output.fileno())
+    finally:
+      sys.stdout.flush()
+      os.dup2(output.fileno(), descriptor)
+
+
 def run(
   worker_command: Sequence[str],
   worker_config: WorkerConfigFactory,
   *,
   reasoning_effort: str,
+  extension_selection: headless_extensions.Selection | None = None,
 ) -> int:
   """Serve ACP on stdin/stdout until the client disconnects."""
+  extensions = None
+  native_context = None
+  if extension_selection is not None:
+    extension_selection.validate()
+    native_context = native_extension_context.Factory(
+      worker_command, worker_config, reasoning_effort=reasoning_effort
+    )
+    extensions = headless_extensions.Factory(
+      extension_selection.load,
+      native_context,
+      required=tuple(path.name for path in extension_selection.directories),
+    )
   return serve_stdio(
     Server(
       worker_config=worker_config,
       transport=_local_transport(worker_command),
       reasoning_effort=reasoning_effort,
       consent=_consent,
+      extensions=extensions,
+      transport_wrapper=native_context.wrap_transport
+      if native_context is not None
+      else None,
     )
   )
 
@@ -1596,11 +1880,12 @@ def serve_stdio(server: Server) -> int:
     The process exit status.
   """
 
-  async def main() -> None:
-    await server.serve(await _stdin_reader(), sys.stdout.buffer)
+  async def main(output: Output) -> None:
+    await server.serve(await _stdin_reader(), output)
 
   try:
-    asyncio.run(main())
+    with _protocol_stdout() as output:
+      asyncio.run(main(output))
   except KeyboardInterrupt:
     return 130
   return 0

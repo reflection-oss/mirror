@@ -137,9 +137,9 @@ pub async fn run_once_stdio(workspace: &Path) -> Result<(), RunOnceError> {
     nix::sys::prctl::set_child_subreaper(true).map_err(std::io::Error::from)?;
     let encoded = read_request().await?;
     let request = ToolCall::decode(encoded.as_slice())?;
-    if std::env::var_os(SANDBOXD_REFRESH_FILE_CACHE_VARIABLE).is_some_and(|value| value == "1") {
-        refresh_file_cache().await?;
-    }
+    refresh_workspace_cache()
+        .await
+        .map_err(RunOnceError::RefreshFileCache)?;
     let response = run_tool_call_until_terminated(workspace, request).await;
     if matches!(response, Err(RunOnceError::Terminated)) {
         reap_cancelled_children().await?;
@@ -151,10 +151,11 @@ pub async fn run_once_stdio(workspace: &Path) -> Result<(), RunOnceError> {
     Ok(())
 }
 
-async fn refresh_file_cache() -> Result<(), RunOnceError> {
-    tokio::fs::write("/proc/sys/vm/drop_caches", "2")
-        .await
-        .map_err(RunOnceError::RefreshFileCache)
+pub(crate) async fn refresh_workspace_cache() -> std::io::Result<()> {
+    if std::env::var_os(SANDBOXD_REFRESH_FILE_CACHE_VARIABLE).is_some_and(|value| value == "1") {
+        tokio::fs::write("/proc/sys/vm/drop_caches", "2").await?;
+    }
+    Ok(())
 }
 
 async fn reap_cancelled_children() -> Result<(), std::io::Error> {

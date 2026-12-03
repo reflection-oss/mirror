@@ -46,10 +46,23 @@ message RunCommandStart {
   optional string workdir = 3;
   uint64 timeout_millis = 4;
 }
+message TerminalSize {
+  uint32 rows = 1;
+  uint32 cols = 2;
+}
+// A terminal always starts the guest shell in sandboxd's configured workspace.
+message TerminalStart {
+  string call_id = 1;
+  uint64 timeout_millis = 2;
+  TerminalSize size = 3;
+}
 message RunCommandRequest {
   oneof input {
     RunCommandStart start = 1;
     bytes stdin = 2;
+    // A distinct start variant prevents old guests from degrading to pipes.
+    TerminalStart terminal = 3;
+    TerminalSize resize = 4;
   }
 }
 message RunCommandResponse {

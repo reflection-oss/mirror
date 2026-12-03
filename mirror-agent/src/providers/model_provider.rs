@@ -27,6 +27,7 @@ use super::Llm;
 use super::LlmError;
 use super::LocalRequestGuard;
 use super::ModelRequestGuard;
+use super::PromptCacheLifetime;
 use super::Reflection;
 use super::ResponsesClient;
 use super::ResponsesConfig;
@@ -44,6 +45,7 @@ pub struct ModelProvider {
     request_guard: Option<Arc<dyn ModelRequestGuard>>,
     responses_websocket: ResponsesWebSocket,
     vertex_tokens: super::vertex::VertexTokens,
+    cache_lifetime: PromptCacheLifetime,
 }
 
 /// Configuration shared by root agents and subagents.
@@ -78,6 +80,7 @@ impl std::fmt::Debug for ModelProviderConfig {
 /// Model providers and wire protocols supported by the Rust harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModelApi {
+    MirrorServer,
     CodexResponses,
     Responses,
     ChatCompletions,
@@ -115,16 +118,41 @@ impl ModelProvider {
                 "context-window must be a positive token limit".into(),
             ));
         }
-        let client = super::http_client(config.request_timeout)?;
-        Ok(Self {
-            responses_websocket: ResponsesWebSocket::spawn(config.request_timeout)?,
-            vertex_tokens: super::vertex::VertexTokens::default(),
-            client,
-            local_client: super::local_model_client(config.request_timeout)?,
-            default_config: config,
-            settings_directory: None,
-            request_guard,
+        tokio::task::spawn_blocking(move || {
+            let client = super::http_client(config.request_timeout)?;
+            Ok(Self {
+                responses_websocket: ResponsesWebSocket::spawn(config.request_timeout)?,
+                vertex_tokens: super::vertex::VertexTokens::default(),
+                client,
+                local_client: super::local_model_client(config.request_timeout)?,
+                default_config: config,
+                settings_directory: None,
+                request_guard,
+                cache_lifetime: PromptCacheLifetime::default(),
+            })
         })
+        .await
+        .map_err(|error| LlmError::Request(format!("model HTTP client task failed: {error}")))?
+    }
+
+    /// Resolve model endpoint hosts with `resolver`, so a host can reach
+    /// endpoints through its own relay while TLS and `Host` keep each
+    /// endpoint's own name.
+    pub async fn with_dns_resolver(
+        mut self,
+        resolver: Arc<dyn reqwest::dns::Resolve>,
+    ) -> Result<Self, LlmError> {
+        let timeout = self.default_config.request_timeout;
+        self.client = tokio::task::spawn_blocking(move || {
+            super::build_http_client(
+                super::http_client_builder(timeout)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .dns_resolver(resolver),
+            )
+        })
+        .await
+        .map_err(|error| LlmError::Request(format!("model HTTP client task failed: {error}")))??;
+        Ok(self)
     }
 }
 
@@ -158,6 +186,33 @@ impl ModelProviderConfig {
         directory: Option<&Path>,
     ) -> Result<(String, String), LlmError> {
         let (base_env, base_default, key_env, key_file) = match self.api {
+            ModelApi::MirrorServer => {
+                let base = self
+                    .base_url
+                    .as_deref()
+                    .and_then(|base| reqwest::Url::parse(base).ok())
+                    .filter(|url| {
+                        (url.scheme() == "https"
+                            || (url.scheme() == "http"
+                                && matches!(
+                                    url.host_str(),
+                                    Some("localhost" | "127.0.0.1" | "[::1]")
+                                )))
+                            && url.host_str().is_some()
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                            && url.path() == "/v1"
+                            && url.query().is_none()
+                            && url.fragment().is_none()
+                    })
+                    .ok_or_else(|| {
+                        LlmError::Request(
+                            "Mirror server inference requires a secure /v1 endpoint".into(),
+                        )
+                    })?;
+                // Tailnet identity authenticates the execution host; never load a provider key.
+                return Ok((base.to_string(), String::new()));
+            }
             ModelApi::LlamaCpp => {
                 let endpoint = crate::local_models::resolve_endpoint(
                     self.base_url.as_deref(),
@@ -167,9 +222,9 @@ impl ModelProviderConfig {
                 return Ok((endpoint, String::new()));
             }
             ModelApi::Gemini => {
-                if self.model != "gemini-4-argon" {
+                if !super::gemini::supports_developer_api_model(&self.model) {
                     return Err(LlmError::Request(
-                        "gemini supports gemini-4-argon only; select /model gemini".into(),
+                        "unsupported Gemini model; select a model from /model gemini".into(),
                     ));
                 }
                 if self
@@ -185,7 +240,7 @@ impl ModelProviderConfig {
                 .or_else(|| std::env::var("GEMINI_API_KEY").ok())
                 .filter(|key| !key.trim().is_empty())
                 .ok_or_else(|| LlmError::Request(
-                    "set GEMINI_API_KEY from Google AI Studio and restart Mirror; Gemini 4 Argon requires paid API access".into(),
+                    "set GEMINI_API_KEY from Google AI Studio and restart Mirror; use a key with paid API access".into(),
                 ))?;
                 return Ok((GEMINI_BASE_URL.into(), key));
             }
@@ -317,6 +372,19 @@ impl ModelProviderConfig {
         if let Some(base_url) = &inference.base_url {
             config.base_url = (!base_url.is_empty()).then(|| base_url.clone());
         }
+        if config.api == ModelApi::MirrorServer {
+            if self.api != ModelApi::MirrorServer
+                || config
+                    .base_url
+                    .as_ref()
+                    .is_some_and(|url| Some(url) != self.base_url.as_ref())
+            {
+                return Err(LlmError::Request(
+                    "restart the worker to change its inference server".into(),
+                ));
+            }
+            config.base_url.clone_from(&self.base_url);
+        }
         if config.base_url != self.base_url {
             config.api_key = None;
         }
@@ -360,6 +428,12 @@ impl ModelProvider {
         self
     }
 
+    #[must_use]
+    pub fn with_cache_lifetime(mut self, lifetime: PromptCacheLifetime) -> Self {
+        self.cache_lifetime = lifetime;
+        self
+    }
+
     pub(super) async fn connection(
         &self,
         config: &ModelProviderConfig,
@@ -395,7 +469,14 @@ impl ModelProvider {
         Ok(())
     }
 
-    /// The selection used when a request names no inference change.
+    pub(crate) async fn verify_connection(
+        &self,
+        inference: &InferenceConfig,
+    ) -> Result<(), LlmError> {
+        self.config_for(Some(inference))?.connection().await?;
+        Ok(())
+    }
+
     pub fn default_config(&self) -> &ModelProviderConfig {
         &self.default_config
     }
@@ -426,17 +507,20 @@ impl Llm for ModelProvider {
         let request_guard = self.request_guard.clone();
         let responses_websocket = self.responses_websocket.clone();
         let local_client = self.local_client.clone();
+        let cache_lifetime = self.cache_lifetime;
         try_stream! {
             let config = config?;
             let mut request = request;
-            for message in &mut request.messages {
-                if let mirror_protocol::chat_record::Message::User(user) = message {
-                    user.content = user.text_content();
-                    user.documents.clear();
+            if config.api != ModelApi::MirrorServer {
+                for message in &mut request.messages {
+                    if let mirror_protocol::chat_record::Message::User(user) = message {
+                        user.content = user.text_content();
+                        user.documents.clear();
+                    }
                 }
-            }
-            if !config.accepts_images() {
-                omit_images(&mut request.messages);
+                if !config.accepts_images() {
+                    omit_images(&mut request.messages);
+                }
             }
             let (base_url, api_key) = if config.api == ModelApi::Vertex {
                 self.vertex_tokens.connection(&config).await?
@@ -527,6 +611,13 @@ impl Llm for ModelProvider {
                         yield event?;
                     }
                 }
+                ModelApi::MirrorServer => {
+                    self.verify_request().await?;
+                    let provider = super::mirror_server::MirrorServer { client: local_client, base_url, model: config.model };
+                    let events = provider.stream(request);
+                    pin_mut!(events);
+                    while let Some(event) = events.next().await { yield event?; }
+                }
                 ModelApi::ChatCompletions
                 | ModelApi::ChatCompletionsNonStreaming
                 | ModelApi::Vercel => {
@@ -554,6 +645,7 @@ impl Llm for ModelProvider {
                             model: config.model,
                             api_key,
                             base_url,
+                            cache_lifetime,
                         },
                         client,
                     );
@@ -625,6 +717,7 @@ impl Llm for ModelProvider {
 impl ModelApi {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::MirrorServer => "mirror-server",
             Self::CodexResponses => "openai-codex-responses",
             Self::Responses => "openai-responses",
             Self::ChatCompletions => "openai-chat-completions",
@@ -687,6 +780,7 @@ impl FromStr for ModelApi {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
+            "mirror-server" => Ok(Self::MirrorServer),
             "openai-codex-responses" => Ok(Self::CodexResponses),
             "openai-responses" => Ok(Self::Responses),
             "reflection" => Ok(Self::Reflection),
@@ -713,8 +807,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::tools::web_test_server::TestResponse;
-    use crate::tools::web_test_server::TestServer;
+    use crate::tools::web::web_test_server::TestResponse;
+    use crate::tools::web::web_test_server::TestServer;
 
     #[test]
     fn a_llama_cpp_session_compacts_only_with_a_model_elsewhere() {
@@ -742,6 +836,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mirror_streams_native_events_without_forwarding_a_personal_key() {
+        let reply = "data: {\"Final\":{\"message\":[],\"usage\":null,\"truncated\":false}}\n\n";
+        let mut server = TestServer::start(vec![TestResponse::text(200, reply)]).await;
+        let config = ModelProviderConfig {
+            api: ModelApi::MirrorServer,
+            model: "beam".into(),
+            base_url: Some(format!("{}/v1", server.base_url)),
+            api_key: Some("synthetic-personal-key".into()),
+            context_window: None,
+            auth_path: None,
+            prompt_cache_key: "session".into(),
+            request_timeout: None,
+            managed_reference: None,
+        };
+        let provider = ModelProvider::new(config, None).await.expect("worker");
+        provider
+            .stream(CompletionRequest {
+                messages: vec![],
+                tools: vec![],
+                metadata: None,
+                inference: None,
+                max_tokens: None,
+            })
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("completion");
+        let request = server.request().await;
+        assert_eq!(request.path, "/v1/inference");
+        assert_eq!(request.authorization, None);
+        let decoded: CompletionRequest =
+            serde_json::from_value(request.body).expect("native request");
+        assert_eq!(decoded.inference.expect("selection").model, "beam");
+    }
+
+    #[tokio::test]
     async fn text_only_model_gets_a_note_where_another_model_gets_the_image() {
         let reply = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         let mut server = TestServer::start(vec![
@@ -764,6 +893,7 @@ mod tests {
             .await
             .expect("provider");
         let text_only = CompletionRequest {
+            metadata: None,
             messages: vec![chat_record::Message::User(UserMessage {
                 parts: Vec::new(),
                 documents: vec![mirror_protocol::TextDocument {
@@ -845,22 +975,25 @@ mod tests {
         let provider = ModelProvider::new(selected.clone(), None)
             .await
             .expect("provider");
-        assert_eq!(
-            super::super::model_context_window(&provider, &selected).await,
-            1_048_576
-        );
-        assert_eq!(
-            selected.connection().await.expect("connection"),
-            (
-                "https://generativelanguage.googleapis.com/v1beta/openai".into(),
-                "synthetic-gemini-key".into(),
-            )
-        );
+        for model in ["gemini-4-argon", "gemini-4-neon"] {
+            selected.model = model.into();
+            assert_eq!(
+                super::super::model_context_window(&provider, &selected).await,
+                1_048_576
+            );
+            assert_eq!(
+                selected.connection().await.expect("connection"),
+                (
+                    "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+                    "synthetic-gemini-key".into(),
+                )
+            );
+        }
         selected.base_url = Some("https://other.invalid".into());
         assert_matches!(selected.connection().await, Err(LlmError::Request(error)) if error.contains("not Vertex AI"));
         selected.base_url = None;
         selected.model = "unverified-model".into();
-        assert_matches!(selected.connection().await, Err(LlmError::Request(error)) if error.contains("gemini-4-argon only"));
+        assert_matches!(selected.connection().await, Err(LlmError::Request(error)) if error.contains("unsupported Gemini model"));
     }
 
     #[tokio::test]
@@ -1106,6 +1239,7 @@ mod tests {
         .await
         .expect("provider");
         let stream = provider.stream(CompletionRequest {
+            metadata: None,
             messages: vec![],
             tools: vec![],
             max_tokens: None,
@@ -1171,6 +1305,7 @@ mod tests {
         .await
         .expect("provider");
         let stream = provider.stream(CompletionRequest {
+            metadata: None,
             messages: vec![],
             tools: vec![],
             max_tokens: None,
@@ -1207,6 +1342,7 @@ mod tests {
         .await
         .expect("missing credentials must not prevent construction");
         let stream = provider.stream(CompletionRequest {
+            metadata: None,
             messages: vec![],
             tools: vec![],
             max_tokens: None,

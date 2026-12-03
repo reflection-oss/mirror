@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 
 use tokio::sync::watch;
@@ -21,7 +20,7 @@ pub(crate) struct GuestProfiles {
 }
 
 pub(crate) struct Guest {
-    egress: Arc<EgressConnector>,
+    _egress: Arc<EgressConnector>,
     environment: HashMap<String, String>,
     _endpoints: Vec<StaticEndpointServer>,
 }
@@ -62,9 +61,11 @@ impl GuestProfiles {
         for endpoint in &self.endpoints {
             endpoints.push(endpoint.start(closing.clone()).await?);
         }
+        let mut environment = self.environment;
+        environment.extend(egress.environment().map(|(k, v)| (k.to_owned(), v)));
         Ok(Guest {
-            egress,
-            environment: self.environment,
+            _egress: egress,
+            environment,
             _endpoints: endpoints,
         })
     }
@@ -137,9 +138,8 @@ impl GuestProfiles {
 }
 
 impl Guest {
-    pub(crate) fn configure_command(&self, command: &mut Command) {
-        self.egress.configure_command(command);
-        command.envs(&self.environment);
+    pub(crate) fn environment(&self) -> &HashMap<String, String> {
+        &self.environment
     }
 }
 

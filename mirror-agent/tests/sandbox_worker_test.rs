@@ -61,7 +61,7 @@ async fn sandboxed_worker_runs_bash_in_the_vm_and_describes_it() {
                 ..Default::default()
             }),
             auth_path: Some(auth.to_str().expect("auth path").into()),
-            approval_mode: ApprovalMode::Auto.into(),
+            approval_mode: ApprovalMode::Bypass.into(),
             include_environment: Some(true),
             ..Default::default()
         }),

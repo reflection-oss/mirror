@@ -438,7 +438,13 @@ impl Git<'_> {
             .run(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
             .await?;
         let common = tokio::fs::canonicalize(common).await?;
-        let output = crate::run_worktree_command(&common, self.command(args), true).await?;
+        let output = crate::run_worktree_command(
+            &common,
+            self.command(args),
+            true,
+            Duration::from_secs(120),
+        )
+        .await?;
         text("worktree", output)
     }
 

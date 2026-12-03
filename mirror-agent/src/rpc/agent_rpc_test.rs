@@ -114,7 +114,7 @@ async fn web_provider_controls_apply_while_idle_and_running() {
     let tools = DirectToolExecutor::new(vec![Arc::new(crate::tools::WebSearchTool::new(
         Box::new(|selection| {
             Ok(Box::new(
-                crate::tools::web_test_provider::MemoryWebProvider(selection),
+                crate::tools::web::web_test_provider::MemoryWebProvider(selection),
             ))
         }),
     ))])
@@ -136,7 +136,7 @@ async fn web_provider_controls_apply_while_idle_and_running() {
         Box::new(tools),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -249,7 +249,7 @@ async fn call_tool_runs_bash_in_the_session_workspace_without_a_turn() {
         Box::new(tool_executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -315,7 +315,7 @@ async fn session_attaches_mid_turn_and_rejects_queued_input_before_closing() {
         Box::new(tool_executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -418,7 +418,7 @@ async fn invalid_message_returns_validation_nack_without_recording_acceptance() 
         Box::new(tool_executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -521,7 +521,7 @@ async fn inference_config_accepts_integer_effort_and_rejects_other_strings() {
         Box::new(tool_executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -599,7 +599,7 @@ async fn request_dispatches_directly_to_agent_service() {
         Box::new(tool_executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -784,7 +784,7 @@ async fn direct_request_stream_serves_agent_rpc() {
         Box::new(tool_executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -858,7 +858,7 @@ async fn message_ids_are_shared_across_rpc_sessions() {
         Box::new(tool_executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -947,7 +947,7 @@ async fn extension_request_identity_survives_service_reconstruction() {
         Box::new(tool_executor),
         Box::new(store),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -1026,7 +1026,7 @@ async fn extension_request_identity_survives_service_reconstruction() {
                 .expect("reopen SQLite store"),
         ),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -1336,7 +1336,7 @@ async fn stable_service() -> (ReactAgentServiceHandle, JoinHandle<()>) {
         Box::new(tool_executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -1696,7 +1696,7 @@ async fn stream_replays_an_input_its_closing_actor_rejected() {
         Box::new(tool_executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -1967,7 +1967,7 @@ async fn reacquired_actor_keeps_the_streams_approval_mode() {
         Box::new(tool_executor),
         Box::new(InMemoryStore::default()),
         "session",
-        AgentApprovalMode::Auto,
+        AgentApprovalMode::Bypass,
         Vec::new(),
         Vec::new(),
         None,
@@ -2001,6 +2001,109 @@ async fn reacquired_actor_keeps_the_streams_approval_mode() {
             message_id: "approval-1".to_string(),
             payload: Some(client_message::Payload::SetApprovalMode(SetApprovalMode {
                 mode: ApprovalMode::Hitl.into(),
+            })),
+        }))
+        .await
+        .expect("approval mode");
+    await_ack(&mut responses, "approval-1").await;
+    first.close().await.expect("close the first service");
+    first_runtime.await.expect("first runtime");
+
+    requests
+        .send(Ok(client_input("message-1", "run it")))
+        .await
+        .expect("input");
+    let call_id = loop {
+        match next_message(&mut responses).await.payload {
+            Some(session_message::Payload::HitlRequest(request)) => {
+                break request.call.expect("gated call").id;
+            }
+            Some(session_message::Payload::RuntimeDelta(RuntimeDelta {
+                payload: Some(runtime_delta::Payload::TurnCompleted(())),
+                ..
+            })) => panic!("the gated tool ran without approval"),
+            _ => {}
+        }
+    };
+    requests
+        .send(Ok(ClientMessage {
+            trace_parent: String::new(),
+            personal_context: None,
+            session_id: "session".to_string(),
+            message_id: "deny-1".to_string(),
+            payload: Some(client_message::Payload::HitlResponse(HitlResponse {
+                call_id,
+                approved: false,
+                source: mirror_protocol::ApprovalSource::Manual.into(),
+                reason: None,
+            })),
+        }))
+        .await
+        .expect("deny");
+    await_turn_completed(&mut responses).await;
+    second.close().await.expect("close the second service");
+    second_runtime.await.expect("second runtime");
+}
+
+#[tokio::test]
+async fn reacquired_actor_keeps_auto_mode_when_beam_is_no_longer_configured() {
+    let (first, first_runtime) = service_saving_modes(
+        beam_provider().await,
+        Arc::new(crate::react_agent_service::tests::RecordedModes::default()),
+    )
+    .await;
+    let tool_executor = DirectToolExecutor::new(vec![Arc::new(GatedTool)]);
+    let agent = ReactAgent::new(
+        GatedModel {
+            calls: AtomicUsize::new(0),
+        },
+        test_provider(crate::providers::DEFAULT_CONTEXT_WINDOW).await,
+        None,
+        SummaryCompactorFactory,
+        &tool_executor,
+        system_prompt(),
+        ReactAgentConfig::default(),
+    )
+    .expect("agent");
+    let (second, second_runtime) = ReactAgentService::start(
+        agent,
+        Box::new(tool_executor),
+        Box::new(InMemoryStore::default()),
+        "session",
+        AgentApprovalMode::Bypass,
+        Vec::new(),
+        Vec::new(),
+        None,
+        tokio::sync::broadcast::channel(1024).0,
+        None,
+        Vec::new(),
+    )
+    .await
+    .expect("service");
+    let second_runtime = tokio::spawn(second_runtime);
+    let source = Arc::new(HandedService {
+        service: Mutex::new(Some(second.clone())),
+        acquired: Arc::new(AtomicUsize::new(0)),
+    });
+    let (requests, request_receiver) = mpsc::channel(4);
+    let (shutdown, _) = broadcast::channel(1);
+    let mut responses = serve_agent_rpc_session(
+        first.clone(),
+        source,
+        ReceiverStream::new(request_receiver),
+        shutdown.subscribe(),
+    )
+    .await
+    .expect("open stream");
+
+    requests
+        .send(Ok(ClientMessage {
+            trace_parent: String::new(),
+            personal_context: None,
+            session_id: "session".to_string(),
+            message_id: "approval-1".to_string(),
+            payload: Some(client_message::Payload::SetApprovalMode(SetApprovalMode {
+                mode: ApprovalMode::Auto.into(),
             })),
         }))
         .await
@@ -2103,7 +2206,7 @@ async fn rejected_approval_mode_is_never_saved() {
     .expect("open stream");
 
     requests
-        .send(Ok(approval_mode_request("", ApprovalMode::Auto)))
+        .send(Ok(approval_mode_request("", ApprovalMode::Bypass)))
         .await
         .expect("unidentified mode");
     assert_matches!(
@@ -2121,6 +2224,130 @@ async fn rejected_approval_mode_is_never_saved() {
     );
     service.close().await.expect("close the service");
     runtime.await.expect("service runtime");
+}
+
+async fn beam_provider() -> crate::providers::ModelProvider {
+    crate::providers::ModelProvider::new(
+        crate::providers::ModelProviderConfig {
+            api: crate::providers::ModelApi::Reflection,
+            model: "Beam-1.0-501B-A23B".into(),
+            context_window: Some(crate::providers::DEFAULT_CONTEXT_WINDOW),
+            api_key: Some("synthetic-test-key".into()),
+            base_url: None,
+            auth_path: None,
+            prompt_cache_key: "session".into(),
+            request_timeout: None,
+            managed_reference: None,
+        },
+        None,
+    )
+    .await
+    .expect("provider")
+}
+
+async fn service_saving_modes(
+    provider: crate::providers::ModelProvider,
+    modes: Arc<crate::react_agent_service::tests::RecordedModes>,
+) -> (ReactAgentServiceHandle, JoinHandle<()>) {
+    let tool_executor = DirectToolExecutor::new(Vec::new());
+    let agent = ReactAgent::new(
+        StableModel,
+        provider,
+        None,
+        SummaryCompactorFactory,
+        &tool_executor,
+        system_prompt(),
+        ReactAgentConfig::default(),
+    )
+    .expect("agent");
+    let (service, runtime) = ReactAgentService::start(
+        agent,
+        Box::new(tool_executor),
+        Box::new(InMemoryStore::default()),
+        "session",
+        crate::SessionApprovalMode::saved(AgentApprovalMode::Hitl, modes),
+        Vec::new(),
+        Vec::new(),
+        None,
+        tokio::sync::broadcast::channel(1024).0,
+        None,
+        Vec::new(),
+    )
+    .await
+    .expect("service");
+    (service, tokio::spawn(runtime))
+}
+
+#[tokio::test]
+async fn auto_approval_mode_is_refused_when_beam_is_not_configured() {
+    let modes = Arc::new(crate::react_agent_service::tests::RecordedModes::default());
+    let (service, runtime) = service_saving_modes(
+        test_provider(crate::providers::DEFAULT_CONTEXT_WINDOW).await,
+        modes.clone(),
+    )
+    .await;
+    let request =
+        session_request(approval_mode_request("mode-1", ApprovalMode::Auto)).expect("valid mode");
+
+    assert_matches!(
+        handled(&service, &mut HashMap::new(), request).await.as_slice(),
+        [SessionOutput::Nack { message_id, reason: SessionNackReason::InvalidRequest, error }]
+            if message_id == "mode-1" && error.contains("Beam-1.0-501B-A23B")
+    );
+    assert_eq!(*modes.saved.lock().expect("saved modes"), []);
+    service.close().await.expect("close");
+    runtime.await.expect("runtime");
+}
+
+#[tokio::test]
+async fn auto_approval_mode_checks_the_provider_the_session_uses() {
+    let modes = Arc::new(crate::react_agent_service::tests::RecordedModes::default());
+    let (service, runtime) = service_saving_modes(
+        test_provider(crate::providers::DEFAULT_CONTEXT_WINDOW).await,
+        modes.clone(),
+    )
+    .await;
+    service
+        .set_inference_config(InferenceConfig {
+            model: "claude-opus-5-5".into(),
+            api: Some("anthropic-messages".into()),
+            base_url: Some("https://anthropic.example".into()),
+            ..InferenceConfig::default()
+        })
+        .await
+        .expect("select an Anthropic model");
+    let request =
+        session_request(approval_mode_request("mode-1", ApprovalMode::Auto)).expect("valid mode");
+
+    assert_matches!(
+        handled(&service, &mut HashMap::new(), request).await.as_slice(),
+        [SessionOutput::Ack { message_id }] if message_id == "mode-1"
+    );
+    assert_eq!(
+        *modes.saved.lock().expect("saved modes"),
+        [AgentApprovalMode::Auto]
+    );
+    service.close().await.expect("close");
+    runtime.await.expect("runtime");
+}
+
+#[tokio::test]
+async fn auto_approval_mode_is_accepted_when_beam_is_configured() {
+    let modes = Arc::new(crate::react_agent_service::tests::RecordedModes::default());
+    let (service, runtime) = service_saving_modes(beam_provider().await, modes.clone()).await;
+    let request =
+        session_request(approval_mode_request("mode-1", ApprovalMode::Auto)).expect("valid mode");
+
+    assert_matches!(
+        handled(&service, &mut HashMap::new(), request).await.as_slice(),
+        [SessionOutput::Ack { message_id }] if message_id == "mode-1"
+    );
+    assert_eq!(
+        *modes.saved.lock().expect("saved modes"),
+        [AgentApprovalMode::Auto]
+    );
+    service.close().await.expect("close");
+    runtime.await.expect("runtime");
 }
 
 #[tokio::test]

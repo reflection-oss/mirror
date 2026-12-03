@@ -80,13 +80,13 @@ pub trait Llm: Send + Sync {
 }
 
 /// An incremental or final event from a streaming model request.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub enum StreamEvent {
-    Content(StreamContent),
-    Reasoning(StreamReasoning),
-    Refusal(StreamRefusal),
-    ToolCall(StreamToolCall),
+    Content(#[serde(with = "super::protobuf_serde::wire")] StreamContent),
+    Reasoning(#[serde(with = "super::protobuf_serde::wire")] StreamReasoning),
+    Refusal(#[serde(with = "super::protobuf_serde::wire")] StreamRefusal),
+    ToolCall(#[serde(with = "super::protobuf_serde::wire")] StreamToolCall),
     /// Cumulative generated tokens reported by the inference provider.
     OutputTokens(u64),
     Final(Completion),

@@ -279,6 +279,21 @@
     {
       "action": "Deliver",
       "event": {
+        "type": "nack",
+        "id": 2
+      },
+      "client": {
+        "busy": true,
+        "interrupting": false,
+        "failed": false,
+        "queue": [],
+        "unacked": [],
+        "awaiting": []
+      }
+    },
+    {
+      "action": "Deliver",
+      "event": {
         "type": "closed"
       },
       "client": {

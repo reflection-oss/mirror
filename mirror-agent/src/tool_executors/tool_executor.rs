@@ -1,5 +1,3 @@
-//! Ordered execution boundary for one committed tool batch.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,17 +13,13 @@ use crate::ApprovalDecision;
 use crate::ApprovalKind;
 use crate::ExecutionContext;
 
-/// Executes one immutable model tool batch.
 pub trait ToolExecutor: Send + Sync {
-    /// Tools whose contracts are exposed by this executor.
     fn tools(&self) -> &[Arc<dyn AnyTool>];
 
-    /// Model-facing definitions derived from the executor's tools.
     fn definitions(&self) -> Vec<ToolDefinition> {
         self.tools().iter().map(|tool| tool.definition()).collect()
     }
 
-    /// Definitions visible to the model under the current execution settings.
     fn definitions_for(&self, context: &ExecutionContext) -> Vec<ToolDefinition> {
         self.definitions()
             .into_iter()
@@ -46,16 +40,18 @@ pub trait ToolExecutor: Send + Sync {
             for tool in registered {
                 tools.extend(tool.inventory(&context, include_nested).await);
             }
-            ToolInventory { tools }
+            ToolInventory {
+                tools,
+                ..ToolInventory::default()
+            }
         })
     }
 
-    /// Whether one named tool requires approval before execution.
-    fn needs_approval(&self, name: &str) -> bool {
+    fn needs_approval(&self, name: &str, arguments: &str) -> bool {
         self.tools()
             .iter()
             .find(|tool| tool.name() == name)
-            .is_some_and(|tool| tool.needs_approval())
+            .is_some_and(|tool| tool.call_needs_approval(arguments))
     }
 
     fn always_asks(&self, name: &str) -> bool {
@@ -65,7 +61,6 @@ pub trait ToolExecutor: Send + Sync {
             .is_some_and(|tool| tool.always_asks())
     }
 
-    /// Return an owned future yielding one output per call in model-call order.
     fn execute(
         &self,
         batch_id: Uuid,
@@ -74,7 +69,6 @@ pub trait ToolExecutor: Send + Sync {
         context: &ExecutionContext,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<ToolOutput>, ToolExecutorError>> + Send>>;
 
-    /// Execute one registered tool with normal approval checks.
     fn call_tool(
         &self,
         name: String,
@@ -87,6 +81,21 @@ pub trait ToolExecutor: Send + Sync {
             .iter()
             .find(|tool| tool.name() == name)
             .cloned();
+        let kind = tool.as_ref().and_then(|tool| {
+            if tool.always_asks() {
+                Some(ApprovalKind::AlwaysAsk)
+            } else if tool.call_needs_approval(&arguments) {
+                Some(ApprovalKind::Ordinary)
+            } else {
+                None
+            }
+        });
+        // A direct invocation's generated ID is not evidence of a model call.
+        let context = if context.tool_call_id().is_none() {
+            context.for_direct_tool_call()
+        } else {
+            context
+        };
         let call = ToolCall {
             id: context
                 .tool_call_id()
@@ -98,31 +107,29 @@ pub trait ToolExecutor: Send + Sync {
             }),
             ..ToolCall::default()
         };
-        let execution = self.execute(
-            Uuid::new_v4(),
-            std::slice::from_ref(&call),
-            &[true],
-            &context,
-        );
+        let batch = Uuid::new_v4();
+        let execution = self.execute(batch, std::slice::from_ref(&call), &[true], &context);
         Box::pin(async move {
+            let mut trace = super::tool_trace::ToolTrace::new(tool.as_deref(), &call, &context);
             if !context.tool_enabled(&name) {
-                return Ok(ToolOutput::error(format!(
-                    "Tool disabled for this chat: {name}"
-                )));
+                return Ok(trace.finish(
+                    "disabled",
+                    ToolOutput::error(format!("Tool disabled for this chat: {name}")),
+                ));
             }
-            let Some(tool) = tool else {
-                return Ok(ToolOutput::failure(format!("Unknown tool: {name}")));
-            };
-            if let Some(reason) = context.review_tool(&call).await? {
-                return Ok(ToolOutput::error(reason));
+            if tool.is_none() {
+                return Ok(trace.finish(
+                    "unknown_tool",
+                    ToolOutput::failure(format!("Unknown tool: {name}")),
+                ));
             }
-            let kind = if tool.always_asks() {
-                Some(ApprovalKind::AlwaysAsk)
-            } else if tool.needs_approval() {
-                Some(ApprovalKind::Ordinary)
-            } else {
-                None
-            };
+            if let Some(reason) = context
+                .review_tool(&call)
+                .await
+                .inspect_err(|_| trace.finish("error", ()))?
+            {
+                return Ok(trace.finish("rejected", ToolOutput::error(reason)));
+            }
             if let Some(kind) = kind {
                 match context
                     .approval_decision(&call, kind)
@@ -130,15 +137,22 @@ pub trait ToolExecutor: Send + Sync {
                     .map(ApprovalDecision::acknowledge)
                 {
                     Ok(decision) if !decision.approved => {
-                        return Ok(ToolOutput::error(
-                            decision.denial_message().unwrap_or("Tool call rejected."),
+                        return Ok(trace.finish(
+                            "rejected",
+                            ToolOutput::error(
+                                decision.denial_message().unwrap_or("Tool call rejected."),
+                            ),
                         ));
                     }
                     Ok(_) => {}
-                    Err(_) => return Ok(ToolOutput::error("Tool approval is unavailable.")),
+                    Err(_) => {
+                        return Ok(trace
+                            .finish("error", ToolOutput::error("Tool approval is unavailable.")))
+                    }
                 }
             }
-            let outputs = execution.await?;
+            let outputs =
+                super::tool_trace::dispatch(batch, vec![trace], &[true], execution).await?;
             context.check_pre_tool_hooks()?;
             let actual = outputs.len();
             let [output]: [ToolOutput; 1] =
@@ -153,7 +167,6 @@ pub trait ToolExecutor: Send + Sync {
     }
 }
 
-/// A failure at the tool-batch execution boundary.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ToolExecutorError {

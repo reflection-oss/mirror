@@ -252,3 +252,25 @@ def test_lazy_blocks_keep_their_original_presentation() -> None:
   focused = history.blocks()[0]
   assert 'Reasoning' in rendering.render_blocks([original.renderable], 80)
   assert 'Reasoning' not in rendering.render_blocks([focused.renderable], 80)
+
+
+def test_goal_is_visible_in_history_and_pinned_until_clear(
+  history: transcript.Transcript,
+) -> None:
+  record = agent_pb2.ExtensionRecord(
+    extension='mirror.goal', kind='snapshot', survives_compaction=True
+  )
+  record.data.update({
+    'sessionId': 'chat',
+    'objective': 'Verify all tests pass',
+    'status': 'Active',
+  })
+  history.append_replayed(agent_pb2.AgentMessage(id='start', extension=record))
+  history.adopt_replayed()
+  assert history.has_conversation
+  assert 'Verify all tests pass' in history.goal_header('chat')
+  assert history.goal_header('other') == ''
+  assert 'Verify all tests pass' in str(history.blocks()[0].source)
+  record.ClearField('data')
+  history.append(agent_pb2.AgentMessage(id='clear', extension=record))
+  assert history.goal_header('chat') == ''

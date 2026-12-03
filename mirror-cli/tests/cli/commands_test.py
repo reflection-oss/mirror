@@ -332,3 +332,12 @@ def test_dispatch_without_a_session_preserves_aliases_and_validation() -> None:
   assert commands.dispatch('/compact', context) == actions.ShowText(
     '/compact requires an open session.', style='ui.warning'
   )
+
+
+def test_goal_accepts_objectives_and_busy_controls() -> None:
+  assert commands.dispatch(
+    '/goal verify the build', _context()
+  ) == actions.GoalCommand('verify the build')
+  assert commands.dispatch(
+    '/goal pause', _context(busy=True)
+  ) == actions.GoalCommand('pause')

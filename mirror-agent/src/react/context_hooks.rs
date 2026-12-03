@@ -18,7 +18,15 @@ use crate::ExecutionContext;
 /// itself reads what it already added from `history` instead of keeping
 /// state of its own. A fork's context has no hooks.
 pub trait ContextHooks: Send + Sync {
-    /// Records that follow `input`, the user's new messages, once committed.
+    /// Named extensions receive committed records; ordinary input hooks receive user messages.
+    fn extension(&self) -> Option<&str> {
+        None
+    }
+
+    /// Restore extension state from the session's active trace before processing new records.
+    fn hydrate(&self, _history: &[AgentMessage]) {}
+
+    /// Records that follow the newly committed input.
     fn on_input<'a>(
         &'a self,
         history: &'a [AgentMessage],
@@ -38,14 +46,14 @@ pub trait ContextHooks: Send + Sync {
         Box::pin(async { Vec::new() })
     }
 
-    /// A turn finished without an error or an interruption.
+    /// Commit non-model records at turn end; queue model-facing messages for the next turn.
     fn on_turn_end<'a>(
         &'a self,
         history: &'a [AgentMessage],
         turn: TurnEnd<'a>,
-    ) -> BoxFuture<'a, ()> {
+    ) -> BoxFuture<'a, Vec<AgentMessage>> {
         let _ = (history, turn);
-        Box::pin(async {})
+        Box::pin(async { Vec::new() })
     }
 }
 

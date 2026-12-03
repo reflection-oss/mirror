@@ -27,3 +27,31 @@ def remote_endpoint(
   if not isinstance(endpoint, str) or not endpoint:
     raise ValueError(f'Invalid packaged remote endpoint: {endpoint!r}')
   return endpoint
+
+
+def harness_feedback(
+  package: pathlib.Path = pathlib.Path(__file__).parent,
+) -> dict[str, str] | None:
+  """Return the feedback service included in the installed distribution."""
+  try:
+    content = (package / 'harness_feedback.json').read_text()
+  except FileNotFoundError:
+    return None
+  match json.loads(content):
+    case {
+      'workspace': str() as workspace,
+      'channelId': str() as channel,
+      'endpoint': str() as endpoint,
+    } if endpoint:
+      return {
+        'workspace': workspace,
+        'channelId': channel,
+        'endpoint': endpoint,
+      }
+    case {'endpoint': _}:
+      raise ValueError('Invalid packaged harness feedback endpoint')
+    case {'workspace': str(), 'channelId': str()}:
+      # Older employee packages contain only their Slack destination.
+      return None
+    case _:
+      raise ValueError('Invalid packaged harness feedback destination')

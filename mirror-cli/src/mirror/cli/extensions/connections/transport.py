@@ -41,13 +41,17 @@ def local_connections(
   return McpConnections(tuple(connections))
 
 
-def daemon_connections() -> tuple[mcp_configuration.McpConnection, ...]:
-  """Resolve local MCPs on the daemon host, including over SSH."""
+def _connections_enabled() -> bool:
   settings = config.Config(config.default_path()).read()
   extension = config.resolve_extension(
     config.extension_overrides(settings.get('extensions'), 'core/connections')
   )
-  if extension.enabled is False:
+  return extension.enabled is not False
+
+
+def daemon_connections() -> tuple[mcp_configuration.McpConnection, ...]:
+  """Resolve local MCPs on the daemon host, including over SSH."""
+  if not _connections_enabled():
     return ()
   return local_connections(
     on_auth_required=lambda name: _LOGGER.warning(

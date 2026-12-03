@@ -30,7 +30,7 @@ pub async fn run_command(
         .stderr(Stdio::piped())
         .process_group(0);
     if let Some(guest) = guest {
-        guest.configure_command(&mut command);
+        command.envs(guest.environment());
     }
     if let Some(workdir) = &request.workdir {
         command.current_dir(workdir);

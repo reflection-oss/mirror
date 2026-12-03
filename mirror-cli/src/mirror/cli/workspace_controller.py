@@ -18,7 +18,7 @@ from mirror.protocol import (
   mirror_pb2,
 )
 
-from mirror import config, project
+from mirror import config, distribution, project
 from mirror.cli import approval_modes
 from mirror.cli import (
   actions,
@@ -366,6 +366,7 @@ class WorkspaceController:
         item.model, item.model, api=item.api, base_url=item.base_url
       )
       for item in self.daemon_defaults.models
+      if item.api != 'mirror-server' or distribution.remote_endpoint()
     )
 
   def resolve_directory(
@@ -466,7 +467,7 @@ class WorkspaceController:
     active: bool = False,
     create_session: bool = False,
     remote_workspace: mirror_pb2.Workspace | None = None,
-    escalated: bool = False,
+    act_for_me: bool = False,
   ) -> workspaces.AgentWorkspace:
     self._records[opened.id] = opened
     if (
@@ -518,10 +519,13 @@ class WorkspaceController:
     values = self._base_config | {
       'conversation_id': opened.session_id,
       'create_session': create_session,
-      'escalate_session': remote and escalated,
+      'act_for_me': remote and act_for_me,
       'attach_running': opened.HasField('inference'),
       'remote_workspace': remote_workspace,
       'remote_model_api': definition.model_api if remote else None,
+      'remote_model_base_url': definition.model_base_url or None
+      if remote
+      else None,
       'model': definition.model,
       'model_api': definition.model_api
       if definition.HasField('model_api')
@@ -538,7 +542,7 @@ class WorkspaceController:
       values['system_prompt'] = definition.system_prompt
     extension_tools = None
     if definition.HasField('tools_allowlist'):
-      builtins = agents.builtins()
+      builtins = agents.builtins(goals=True)
       values['tools'] = tuple(
         name for name in definition.tools_allowlist.names if name in builtins
       )
@@ -2026,19 +2030,19 @@ class WorkspaceController:
     create_session: bool,
     title: str | None = None,
     remote_workspace: mirror_pb2.Workspace | None = None,
-    escalated: bool = False,
+    act_for_me: bool = False,
   ) -> workspaces.AgentWorkspace:
     record = await asyncio.to_thread(self._remote_record, session_id, title)
     existing = self._open_remote(session_id)
     if existing is not None:
-      if escalated:
-        existing.agent.escalate()
+      if act_for_me:
+        existing.agent.act_for_me()
       return existing
     workspace = self._new_view(
       record,
       create_session=create_session,
       remote_workspace=remote_workspace,
-      escalated=escalated,
+      act_for_me=act_for_me,
     )
     self.workspaces.append(workspace)
     self._save_layout()
@@ -2082,9 +2086,9 @@ class WorkspaceController:
     title: str | None = None,
     remote_workspace: mirror_pb2.Workspace | None = None,
     *,
-    escalated: bool = False,
+    act_for_me: bool = False,
   ) -> int | None:
-    """Create or select a remote tab; escalate only when explicitly requested."""
+    """Create or select a remote tab; act for its owner only when asked."""
     if not self._remote_enabled:
       self.selected.show_error('remote AgentRPC endpoint is not configured')
       return None
@@ -2097,15 +2101,15 @@ class WorkspaceController:
       identity, create = str(uuid.uuid4()), True
     existing = self._open_remote(identity)
     if existing is not None:
-      if escalated:
-        existing.agent.escalate()
+      if act_for_me:
+        existing.agent.act_for_me()
       return self._remote_tab_index(identity)
     workspace = await self._append_remote(
       identity,
       create_session=create,
       title=title if create else None,
       remote_workspace=remote_workspace if create else None,
-      escalated=escalated,
+      act_for_me=act_for_me,
     )
     await workspace.start()
     return self._remote_tab_index(identity)

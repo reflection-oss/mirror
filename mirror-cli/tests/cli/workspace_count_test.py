@@ -64,8 +64,8 @@ class _Agent:
   def submit_message(self, message: agent_pb2.UserMessage) -> None:
     raise AssertionError(f'Unexpected message: {message!r}')
 
-  def escalate(self) -> None:
-    raise AssertionError('Unexpected escalation')
+  def act_for_me(self) -> None:
+    raise AssertionError('Unexpected act for me')
 
   def show_error(self, message: str) -> None:
     self.errors.append(message)

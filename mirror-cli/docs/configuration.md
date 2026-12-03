@@ -23,6 +23,9 @@ API key does not select it.
 | ChatGPT plan via Codex         | `openai-codex-responses`  | Existing Codex CLI login                       |
 | Custom Chat Completions server | `openai-chat-completions` | Endpoint-specific; `--api-key` if required     |
 
+With `GEMINI_API_KEY` set, select `/model gemini` → **Gemini 4 Neon** or start
+`mirror --model gemini-4-neon`. No Vertex setup or remote session is needed.
+
 `vercel` sends Chat Completions requests to `https://ai-gateway.vercel.sh/v1`
 and defaults to `reflection/beam`; gateway model IDs take the form
 `provider/model`. Like `gemini` and `reflection`, it accepts no custom
